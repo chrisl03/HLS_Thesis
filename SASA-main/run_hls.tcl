@@ -18,7 +18,7 @@ open_solution -flow_target vitis -reset "unikernel"
 
 set_part {xcu55c-fsvh2892-2L-e}
 
-create_clock -period 4.000 -name default
+create_clock -period 4.444 -name default
 
 config_compile -pipeline_loops 0
 config_interface -m_axi_conservative_mode=0

@@ -1,38 +1,35 @@
-// unikernel.cpp — Vitis HLS port of the TAPA-generated SASA single-PE (DENOISE2D, 1024x1024)
+// unikernel.cpp — Vitis HLS port of the TAPA-generated SASA single-PE (JACOBI2D, 720x1024)
 //
-// WHAT WAS CHANGED (and ONLY this — the compute is untouched):
-//   * tapa::istream/ostream  -> hls::stream           (stream port types)
-//   * s << x  /  s >> x       -> s.write(x) / x=s.read()   (standard hls::stream API)
-//   * tapa::mmap/async_mmap  -> hls::burst_maxi        (HBM ports) + m_axi pragmas on the top
-//   * tapa::task().invoke(..) -> a #pragma HLS DATAFLOW region of plain function calls
+// This is your proven plain-HLS DENOISE2D scaffold with ONLY 4 things swapped for jacobi:
+//   (1) the stencil-kernel body     : 4 squared-diffs  ->  5-point average /5
+//   (2) the stencil-kernel name     : DENOISE2D_* -> JACOBI2D_*
+//   (3) the PE function name        : DENOISE2D   -> JACOBI2D
+//   (4) the include                 : "DENOISE2D.h" -> "JACOBI2D.h"
 //
-// FORCED, NON-OPTIONAL fixes (the generated code could not compile either way):
-//   * the async_mmap `load` is split into read_source + write_product. A single read+write
-//     loop DEADLOCKS in HLS: DENOISE2D consumes 129 words before its first output, so the
-//     write side would block forever. TAPA hid this with async decoupling; HLS needs 2 procs.
-//   * the undefined/duplicate generator symbols (inter_kernel, load_top/center/bot, the three
-//     identical `load`s, inter_kernel_top/center/bot) are omitted — they are not used in the
-//     COUNT=1 path and would not compile (undefined refs / redefinition).
-//   * valid for ITERATION = 1 (the generated config). For iters>1 the inter-kernel ping-pong
-//     would need to be added back.
+// Everything else is byte-for-byte identical, because:
+//   * the reuse window (source_block_m64, two depth-63 FIFOs, source_block_+/-1/64) depends on
+//     GRID_COLS=1024 -> 64 words/row, which is UNCHANGED. Only GRID_ROWS (720) differs, and that
+//     lives in the header (PART_ROWS / MIDDLE_REGION), not here.
+//   * jacobi uses the SAME 5-point neighbourhood as denoise, so the .range() neighbour extraction
+//     is reused verbatim; only the arithmetic on those 5 values changes.
 #include <hls_stream.h>
 #include "hls_burst_maxi.h"
 #include "math.h"
-#include "DENOISE2D.h"
+#include "JACOBI2D.h"
 
-static float DENOISE2D_stencil_kernel(float source_0_1, float source_0_0,
+static float JACOBI2D_stencil_kernel(float source_0_1, float source_0_0,
   float source_m1_0, float source_1_0, float source_0_m1)
 {
   /*
-    (source(0, 0) - source(0, -1)) * (source(0, 0) - source(0, -1)) + (source(0, 0) - source(0, 1)) * (source(0, 0) - source(0, 1)) + (source(0, 0) - source(-1, 0)) * (source(0, 0) - source(-1, 0)) + (source(0, 0) - source(1, 0)) * (source(0, 0) - source(1, 0))
+    ((source(0, 0) + source(0, -1) + source(0, 1) + source(-1, 0) + source(1, 0)) / 5)
   */
-  return (source_0_0 - source_0_m1) * (source_0_0 - source_0_m1) + (source_0_0 - source_0_1) * (source_0_0 - source_0_1) + (source_0_0 - source_m1_0) * (source_0_0 - source_m1_0) + (source_0_0 - source_1_0) * (source_0_0 - source_1_0);
+  return (source_0_0 + source_0_m1 + source_0_1 + source_m1_0 + source_1_0) / 5.0f;
 } // stencil kernel definition
 
-// ======================= DENOISE2D : the single PE (compute) =======================
-// Byte-for-byte the generated function; only the two stream ports and the << / >> operators
-// were converted to the standard hls::stream API.
-void DENOISE2D(hls::stream<INTERFACE_WIDTH>& source,
+// ======================= JACOBI2D : the single PE (compute) =======================
+// Byte-for-byte the generated/converted function; only the two stream ports and the << / >>
+// operators were converted to the standard hls::stream API (same as your denoise).
+void JACOBI2D(hls::stream<INTERFACE_WIDTH>& source,
   hls::stream<INTERFACE_WIDTH>& product, int iters)
 {
   INTERFACE_WIDTH source_block_m64;
@@ -93,7 +90,7 @@ void DENOISE2D(hls::stream<INTERFACE_WIDTH>& source,
         uint32_t temp_source_0_m1 = (k<1)?source_block_m1.range(idx_k + 511, idx_k + 480) : source_block_0.range(idx_k + -1, idx_k + -32);
         source_0_m1[k] = *((float*)(&temp_source_0_m1));
 
-        float result = DENOISE2D_stencil_kernel(source_0_1[k], source_0_0[k], source_m1_0[k], source_1_0[k], source_0_m1[k]);
+        float result = JACOBI2D_stencil_kernel(source_0_1[k], source_0_0[k], source_m1_0[k], source_1_0[k], source_0_m1[k]);
         out_temp.range(idx_k+31, idx_k) = *((uint32_t *)(&result));
       }
       product.write(out_temp);
@@ -142,8 +139,8 @@ void write_product(hls::burst_maxi<INTERFACE_WIDTH> product, hls::stream<INTERFA
 }
 
 // ============================ top : COUNT=1 single PE ============================
-// TAPA:  tapa::task().invoke(inter_kernel, ...).invoke(DENOISE2D, ...)
-//  ->    one HLS DATAFLOW region: read_source -> DENOISE2D -> write_product
+// TAPA:  tapa::task().invoke(inter_kernel, ...).invoke(JACOBI2D, ...)
+//  ->    one HLS DATAFLOW region: read_source -> JACOBI2D -> write_product
 void unikernel(hls::burst_maxi<INTERFACE_WIDTH> source_0,
                hls::burst_maxi<INTERFACE_WIDTH> product_0, uint32_t iters)
 {
@@ -159,6 +156,6 @@ void unikernel(hls::burst_maxi<INTERFACE_WIDTH> source_0,
   #pragma HLS STREAM variable=k_rd_0 depth=4
 
   read_source(source_0, k_wr_0);
-  DENOISE2D(k_wr_0, k_rd_0, iters);
+  JACOBI2D(k_wr_0, k_rd_0, iters);
   write_product(product_0, k_rd_0);
 }

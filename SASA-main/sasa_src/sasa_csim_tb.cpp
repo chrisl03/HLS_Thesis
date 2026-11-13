@@ -1,19 +1,20 @@
-// sasa_csim_tb.cpp — C-sim / co-sim testbench for the SASA DENOISE2D single-PE (unikernel).
+// sasa_csim_tb.cpp — C-sim / co-sim testbench for the SASA JACOBI2D single-PE (unikernel).
 //
-// Purpose: prove the dataflow runs end-to-end WITHOUT deadlock (csim) and give the cycle count
-// for GFLOP/s (cosim). It fills `source` with a deterministic ramp, runs the kernel once
-// (ITERATION), and sanity-checks that every produced lane is finite and the output is not all-zero.
+// Same sanity-check TB as your DENOISE2D one (only the header + labels changed): it fills
+// `source` with a deterministic ramp, runs the kernel once (ITERATION), and checks that every
+// produced lane is finite and the output is not all-zero. That proves the dataflow runs
+// end-to-end WITHOUT deadlock (csim) and gives the cycle count for throughput (cosim).
 //
 // NOTE: this does NOT compare against a CPU golden stencil — replicating the exact SASA padding
 // (TOP_APPEND/BOTTOM_APPEND halo) + 512-bit packing would be a second implementation and risks
-// false mismatches. For the SODA-vs-SASA comparison the metric is throughput (cosim latency at the
-// same 250 MHz). Ask if you want a full numeric golden added.
+// false mismatches. For the SODA-vs-SASA comparison the metric is throughput (cosim latency at
+// the same clock). Ask if you want a full numeric golden added.
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
 #include <vector>
-#include "DENOISE2D.h"
+#include "JACOBI2D.h"
 #include "hls_burst_maxi.h"
 
 void unikernel(hls::burst_maxi<INTERFACE_WIDTH> source_0,
@@ -30,7 +31,7 @@ static inline void set_lane(INTERFACE_WIDTH& w, int lane, float f) {
 
 int main() {
   const size_t N = (size_t)MIDDLE_REGION;
-  printf("SASA DENOISE2D csim | grid %dx%d | MIDDLE_REGION=%zu words | ITERATION=%d | PARA_FACTOR=%d\n",
+  printf("SASA JACOBI2D csim | grid %dx%d | MIDDLE_REGION=%zu words | ITERATION=%d | PARA_FACTOR=%d\n",
          GRID_ROWS, GRID_COLS, N, ITERATION, PARA_FACTOR);
 
   std::vector<INTERFACE_WIDTH> source(N), product(N);
@@ -45,7 +46,7 @@ int main() {
   // burst_maxi is constructed from the host array pointer in csim (same as your SODA tb)
   unikernel(source.data(), product.data(), (uint32_t)ITERATION);
 
-  const size_t N_out = (size_t)(GRID_COLS / WIDTH_FACTOR) * PART_ROWS;  // words DENOISE2D emits
+  const size_t N_out = (size_t)(GRID_COLS / WIDTH_FACTOR) * PART_ROWS;  // words JACOBI2D emits
   size_t nonzero = 0; bool finite_ok = true;
   for (size_t i = 0; i < N_out; i++)
     for (int k = 0; k < PARA_FACTOR; k++) {

@@ -1,6 +1,6 @@
 #
-# SASA DENOISE2D single-PE (COUNT=1) on Alveo U55C — same Makefile as your K=16 SODA flow,
-# only KERNEL_NAME / dirs / sources changed.
+# SASA JACOBI2D single-PE (COUNT=1) on Alveo U55C — same Makefile as your K=16 SODA flow,
+# only KERNEL_NAME / dirs / sources changed. Kernel clock locked to 225 MHz (SASA paper target).
 #
 
 SHELL := /bin/bash
@@ -95,11 +95,14 @@ VPP_FLAGS += -g
 endif
 KERNEL_INC_FLAGS += -I$(KERNEL_DIR)
 
+# Lock the kernel clock to 225 MHz (match the SASA paper's U280 target) — link step only
+VPP_LDFLAGS += --kernel_frequency 225
+
 ############################## Host Build Flags ##############################
 CXXFLAGS += -Wall -O0 -g -std=c++17 -fmessage-length=0
 INC_FLAGS += -I./ -I./$(KERNEL_DIR) -I./$(HOST_DIR)
 
-# DENOISE2D.h pulls in ap_int.h (ap_uint<512>), which lives in the Vitis HLS include dir,
+# JACOBI2D.h pulls in ap_int.h (ap_uint<512>), which lives in the Vitis HLS include dir,
 # NOT in XRT. Add it so the x86 host can compile. Needs XILINX_HLS (set by Vitis settings64).
 HLS_INC ?= $(XILINX_HLS)/include
 INC_FLAGS += -I$(HLS_INC)

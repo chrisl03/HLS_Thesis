@@ -1,7 +1,7 @@
 #ifndef JACOBI2D_H
 #define JACOBI2D_H
 
-#define GRID_ROWS 1024
+#define GRID_ROWS 720
 #define GRID_COLS 1024
 
 #define KERNEL_COUNT 1
