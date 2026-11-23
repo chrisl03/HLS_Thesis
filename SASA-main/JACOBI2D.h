@@ -7,7 +7,7 @@
 #define KERNEL_COUNT 1
 #define PART_ROWS GRID_ROWS / KERNEL_COUNT
 
-#define ITERATION 1
+#define ITERATION 4
 
 #include "ap_int.h"
 #include <inttypes.h>
@@ -16,7 +16,7 @@
 	const int WIDTH_FACTOR = DWIDTH/32;
 #define PARA_FACTOR 16
 
-#define STAGE_COUNT 1
+#define STAGE_COUNT 4
 #define TOP_APPEND 64
 #define BOTTOM_APPEND 65
 #define OVERLAP_TOP_OVERHEAD 0
