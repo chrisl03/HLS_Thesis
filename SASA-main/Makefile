@@ -178,7 +178,7 @@ $(FINAL_XCLBIN): $(LINK_OUTPUT) | $(BUILD_DIR)
 ############################## Host Rules ##############################
 HOST_OBJS := $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(HOST_SRCS))
 
-$(BUILD_DIR)/%.o: %.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: %.cpp $(wildcard $(KERNEL_DIR)/*.h) | $(BUILD_DIR)
 	mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(INC_FLAGS) -c -o $@ $<
 

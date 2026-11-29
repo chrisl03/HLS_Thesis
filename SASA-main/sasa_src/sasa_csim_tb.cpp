@@ -1,66 +1,92 @@
-// sasa_csim_tb.cpp — C-sim / co-sim testbench for the SASA JACOBI2D single-PE (unikernel).
+// sasa_csim_tb.cpp — csim/cosim testbench for the kernel-internal ping-pong unikernel.
+// Build flags: -DTOTAL_ITERS=<N> (multiple of 8; default 16 = 2 passes; 8 = single pass);
+//              -DGRID_ROWS=64 -DMAX_ITERS=16 (same flags on kernel AND TB) for a fast small-grid cosim.
+// SASA overlap scheme: buffers hold grid + halo for MAX_ITERS iterations. The golden uses the same row-major
+// neighbour definition as the streaming stencil, so the WHOLE GRID_ROWS x 1024 output is compared.
 //
-// Same sanity-check TB as your DENOISE2D one (only the header + labels changed): it fills
-// `source` with a deterministic ramp, runs the kernel once (ITERATION), and checks that every
-// produced lane is finite and the output is not all-zero. That proves the dataflow runs
-// end-to-end WITHOUT deadlock (csim) and gives the cycle count for throughput (cosim).
+// Verifies (a) the multi-pass recirculation produces CORRECT Jacobi values (golden compare on the
+// deep interior) and (b) no deadlock (runs to completion in csim; FIFO depths in cosim).
 //
-// NOTE: this does NOT compare against a CPU golden stencil — replicating the exact SASA padding
-// (TOP_APPEND/BOTTOM_APPEND halo) + 512-bit packing would be a second implementation and risks
-// false mismatches. For the SODA-vs-SASA comparison the metric is throughput (cosim latency at
-// the same clock). Ask if you want a full numeric golden added.
+// total_iters = TOTAL_ITERS (default 16 = 2 passes of STAGE_COUNT). The kernel recirculates
+// ceil(TOTAL_ITERS/STAGE_COUNT) passes, alternating buf0<->buf1. Result ends in buf1 if the
+// pass count is odd, else buf0. Golden = TOTAL_ITERS plain 2D Jacobi sweeps on the same field;
+// compared on the deep interior (margin clears the per-pass halo + col-wrap contamination).
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
 #include <vector>
 #include "JACOBI2D.h"
-#include "hls_burst_maxi.h"
 
-void unikernel(hls::burst_maxi<INTERFACE_WIDTH> source_0,
-               hls::burst_maxi<INTERFACE_WIDTH> product_0, uint32_t iters);
+#ifndef TOTAL_ITERS
+#define TOTAL_ITERS 16
+#endif
 
-static inline float get_lane(const INTERFACE_WIDTH& w, int lane) {
-  uint32_t b = (uint32_t)w.range(lane * 32 + 31, lane * 32);
-  float f; std::memcpy(&f, &b, sizeof(f)); return f;
-}
-static inline void set_lane(INTERFACE_WIDTH& w, int lane, float f) {
-  uint32_t b; std::memcpy(&b, &f, sizeof(b));
-  w.range(lane * 32 + 31, lane * 32) = b;
-}
+void unikernel(INTERFACE_WIDTH* buf0, INTERFACE_WIDTH* buf1, uint32_t total_iters);
 
-int main() {
-  const size_t N = (size_t)MIDDLE_REGION;
-  printf("SASA JACOBI2D csim | grid %dx%d | MIDDLE_REGION=%zu words | ITERATION=%d | PARA_FACTOR=%d\n",
-         GRID_ROWS, GRID_COLS, N, ITERATION, PARA_FACTOR);
+static inline void set_lane(INTERFACE_WIDTH& w, int k, float f){ uint32_t b; std::memcpy(&b,&f,4); w.range(k*32+31,k*32)=b; }
+static inline float get_lane(const INTERFACE_WIDTH& w, int k){ uint32_t b=(uint32_t)w.range(k*32+31,k*32); float f; std::memcpy(&f,&b,4); return f; }
+static inline float field(int r, int c){ return (float)(((r*GRID_COLS + c) % 997)) * 0.01f; }
 
-  std::vector<INTERFACE_WIDTH> source(N), product(N);
-  for (size_t i = 0; i < N; i++) {
-    INTERFACE_WIDTH w = 0;
-    for (int k = 0; k < PARA_FACTOR; k++)
-      set_lane(w, k, (float)(((i * PARA_FACTOR + k) % 997) * 0.01f));
-    source[i]  = w;
-    product[i] = 0;
+int main(){
+  const int    BPR  = GRID_COLS / WIDTH_FACTOR;      // 64
+  const size_t NW   = MIDDLE_REGION;
+  const int    OROWS= PART_ROWS;                      // 720
+  const int    RIN  = (int)(NW / BPR);
+  const int    W    = GRID_COLS;
+  const unsigned total = TOTAL_ITERS;
+  const unsigned passes = (total + STAGE_COUNT - 1) / STAGE_COUNT;
+
+  printf("PINGPONG TB | grid %dx%d | STAGE_COUNT=%d | total_iters=%u | passes=%u\n",
+         GRID_ROWS, GRID_COLS, STAGE_COUNT, total, passes);
+
+  std::vector<INTERFACE_WIDTH> b0(NW), b1(NW);
+  for (size_t t=0;t<NW;t++){
+    INTERFACE_WIDTH w=0; int r=(int)(t/BPR), bc=(int)(t%BPR);
+    for (int k=0;k<16;k++) set_lane(w,k, field(r, bc*16+k));
+    b0[t]=w; b1[t]=w;                                 // both filled so halo is defined
   }
 
-  // burst_maxi is constructed from the host array pointer in csim (same as your SODA tb)
-  unikernel(source.data(), product.data(), (uint32_t)ITERATION);
+  unikernel(b0.data(), b1.data(), total);
 
-  const size_t N_out = (size_t)(GRID_COLS / WIDTH_FACTOR) * PART_ROWS;  // words JACOBI2D emits
-  size_t nonzero = 0; bool finite_ok = true;
-  for (size_t i = 0; i < N_out; i++)
-    for (int k = 0; k < PARA_FACTOR; k++) {
-      float v = get_lane(product[i], k);
-      if (!std::isfinite(v)) finite_ok = false;
-      if (v != 0.0f) nonzero++;
+  // result buffer: buf1 if passes odd, else buf0
+  const std::vector<INTERFACE_WIDTH>& res = (passes & 1u) ? b1 : b0;
+
+  // golden: `total` plain 2D Jacobi sweeps (clamped boundary) on the same field
+  std::vector<float> g((size_t)RIN*W), gn((size_t)RIN*W);
+  for (int r=0;r<RIN;r++) for (int c=0;c<W;c++) g[(size_t)r*W+c]=field(r,c);
+  for (unsigned it=0; it<total; it++){
+    for (int r=0;r<RIN;r++) for (int c=0;c<W;c++){
+      // row-major neighbours (same definition as the streaming kernel): left of col 0 is the last cell of
+      // the previous row, right of col 1023 is the first cell of the next row. Only the first/last BUFFER
+      // rows stay fixed; they are >= N rows away from every compared output cell.
+      if (r==0||r==RIN-1){ gn[(size_t)r*W+c]=g[(size_t)r*W+c]; continue; }
+      gn[(size_t)r*W+c]=(g[(size_t)r*W+c]+g[(size_t)r*W+c-1]+g[(size_t)r*W+c+1]
+                        +g[(size_t)(r-1)*W+c]+g[(size_t)(r+1)*W+c])/5.0f;
     }
+    g.swap(gn);
+  }
 
-  printf("checked %zu output words | nonzero lanes = %zu | all finite = %s\n",
-         N_out, nonzero, finite_ok ? "yes" : "NO");
-  for (int i = 0; i < 3; i++)
-    printf("  product[%d]: lane0=%g lane1=%g\n", i, get_lane(product[i], 0), get_lane(product[i], 1));
+  // read kernel result into 2D
+  std::vector<float> out((size_t)OROWS*W);
+  for (int o=0;o<OROWS;o++) for (int bc=0;bc<BPR;bc++) for (int k=0;k<16;k++)
+    out[(size_t)o*W + bc*16+k] = get_lane(res[(size_t)o*BPR+bc], k);
 
-  if (!finite_ok || nonzero == 0) { printf("CSIM FAILED\n"); return 1; }
-  printf("CSIM PASSED (ran to completion, no deadlock)\n");
-  return 0;
+  // compare the WHOLE output grid: output row o == golden row o+N (each pass shifts 8 rows), all rows, all cols.
+  const int r0 = 0, r1 = OROWS, c0 = 0, c1 = W;
+  bool geom_ok = (total % STAGE_COUNT == 0) && (total <= MAX_ITERS) && (OROWS + 2*(int)total <= RIN) && (c1 > c0);
+  double sum=0, mx=0; size_t n=0;
+  if (geom_ok) for (int o=r0;o<r1;o++) for (int c=c0;c<c1;c++){
+    double e=std::fabs((double)out[(size_t)o*W+c]-(double)g[(size_t)(o+total)*W+c]);
+    sum+=e; mx=std::max(mx,e); n++;
+  }
+  const double TOL = 1e-2;
+  bool ok = geom_ok && (n > 0) && (mx < TOL);
+  printf("window rows[%d,%d) cols[%d,%d) = %zu cells | offset=%u | mean|err|=%.3e  max|err|=%.3e  (tol %.0e)%s\n",
+         r0, r1, c0, c1, n, total, n? sum/(double)n : 0.0, mx, TOL, geom_ok? "" : "  [BAD GEOMETRY: check TOTAL_ITERS/MAX_ITERS]");
+  if (n){ int o=(r0+r1)/2, c=(c0+c1)/2;
+    printf("sample (r%d,c%d): HW=%.5f G=%.5f\n", o, c, out[(size_t)o*W+c], g[(size_t)(o+total)*W+c]); }
+  printf("\n%s\n", ok ? "PINGPONG TB PASSED — correct multi-pass values, no deadlock"
+                       : "PINGPONG TB FAILED");
+  return ok ? 0 : 1;
 }
