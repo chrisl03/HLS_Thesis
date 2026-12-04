@@ -1,4 +1,4 @@
-# ============ Vitis / Vivado build dirs (δικά σου) ============
+# ============ Vitis / Vivado build dirs============
 hls_project
 _x.*
 .Xil
@@ -6,12 +6,12 @@ _x.*
 build_dir.*/
 v++*
 
-# ============ Logs & data dumps (δικά σου) ============
+# ============ Logs & data dumps ============
 *.log
 *.csv
 xrt.*
 
-# ============ Python bytecode (ο καταιγισμός .pyc στο codegen/) ============
+# ============ Python bytecode ============
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -52,3 +52,20 @@ work.*/
 *.swp
 *.swo
 .DS_Store
+
+
+cat >> .gitignore <<'EOF'
+
+# ============ 3-SLR flow: cosim projects, packaging, executables, report copies ============
+hls_project*/
+pingpong_*/
+package.*/
+*.exe
+*.o
+*.package_summary
+*.run_summary
+post_impl_*/
+.report_backup/
+EOF
+git status --short | wc -l
+git status --short

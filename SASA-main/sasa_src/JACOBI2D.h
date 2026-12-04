@@ -25,9 +25,14 @@
 #define OVERLAP_BOTTOM_OVERHEAD 0
 #define DECRE_TOP_APPEND 64
 #define DECRE_BOTTOM_APPEND 65
+// 3-SLR temporal chain: STAGE_COUNT PEs per kernel, NUM_CHAINS kernels in series (SLR0 io kernel + 2 chain kernels)
+#ifndef NUM_CHAINS
+#define NUM_CHAINS 3
+#endif
+#define TOTAL_STAGES (STAGE_COUNT*NUM_CHAINS)   // iterations per pass (24)
 #ifndef MAX_ITERS          // largest total_iters the HBM buffers are sized for (multiple of STAGE_COUNT)
 #define MAX_ITERS 256
 #endif
-// buffer = grid + halo for ALL MAX_ITERS iterations (SASA overlap scheme: each pass consumes 8 iterations of halo)
+// buffer = grid + halo for ALL MAX_ITERS iterations (SASA overlap scheme: each pass consumes TOTAL_STAGES iterations of halo)
 #define MIDDLE_REGION (GRID_COLS/WIDTH_FACTOR*PART_ROWS + (TOP_APPEND+BOTTOM_APPEND)*(MAX_ITERS-1) + TOP_APPEND + BOTTOM_APPEND + 2)
 #endif

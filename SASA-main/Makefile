@@ -1,6 +1,9 @@
 #
-# SASA JACOBI2D single-PE (COUNT=1) on Alveo U55C — same Makefile as your K=16 SODA flow,
-# only KERNEL_NAME / dirs / sources changed. Kernel clock locked to 225 MHz (SASA paper target).
+# SASA JACOBI2D temporal, 3 SLRs (24 PEs) on Alveo U55C.
+# Two kernels from the SAME source sasa_src/unikernel.cpp -> two .xo:
+#   unikernel.xo   (SLR0: HBM, ping-pong, PEs 0..7)
+#   jacobi_slr.xo  (instantiated twice by system.cfg: SLR1 PEs 8..15, SLR2 PEs 16..23)
+# linked into one unikernel.xclbin.
 #
 
 SHELL := /bin/bash
@@ -37,8 +40,11 @@ EDGE_COMMON_SW ?= ${EDGE_COMMON_SW_PATH}/xilinx-versal-common-v2023.2
 SYSROOT_PATH ?= /opt/petalinux/2023.2
 SYSROOT      ?= $(SYSROOT_PATH)/sysroots/cortexa72-cortexa53-xilinx-linux
 
-# IMPORTANT: must match the top function name in unikernel.cpp
+# IMPORTANT: must match the top function names in unikernel.cpp
 KERNEL_NAME ?= unikernel
+CHAIN_NAME  ?= jacobi_slr
+# HLS clock given per kernel on the command line (no clock= line in hls.cfg, see hls.cfg)
+HLS_CLOCK   ?= 225000000
 
 KERNEL_DIR  ?= sasa_src
 HOST_DIR    ?= sasa_host
@@ -64,6 +70,7 @@ TEMP_DIR  := ./_x.$(TARGET).$(XSA)
 BUILD_DIR := ./build_dir.$(TARGET).$(XSA)
 
 KERNEL_XO := $(TEMP_DIR)/$(KERNEL_NAME).xo
+CHAIN_XO  := $(TEMP_DIR)/$(CHAIN_NAME).xo
 DFX_RP_XSA := $(dir $(DEVICE))/hw/rp.xsa
 
 ifneq ($(wildcard $(DFX_RP_XSA)),)
@@ -93,10 +100,10 @@ VPP_FLAGS += -t $(TARGET) --platform $(DEVICE) --save-temps --optimize 2 --repor
 ifneq ($(TARGET), hw)
 VPP_FLAGS += -g
 endif
-KERNEL_INC_FLAGS += -I$(KERNEL_DIR)
-
-# Lock the kernel clock to 225 MHz (match the SASA paper's U280 target) — link step only
+# kernel clock of the LINK (all CUs: unikernel, jacobi_slr_1, jacobi_slr_2). Without it v++ keeps the
+# platform default 300 MHz ([clock] defaultFreqHz in system.cfg was not applied).
 VPP_LDFLAGS += --kernel_frequency 225
+KERNEL_INC_FLAGS += -I$(KERNEL_DIR)
 
 ############################## Host Build Flags ##############################
 CXXFLAGS += -Wall -O0 -g -std=c++17 -fmessage-length=0
@@ -149,8 +156,8 @@ all_no_hls:
 host: $(EXECUTABLE)
 build: check-vitis $(BINARY_CONTAINERS)
 xclbin: build
-hls: check-vitis check-devices $(KERNEL_XO)
-	@echo "INFO: HLS compile complete -> $(KERNEL_XO)"
+hls: check-vitis check-devices $(KERNEL_XO) $(CHAIN_XO)
+	@echo "INFO: HLS compile complete -> $(KERNEL_XO) $(CHAIN_XO)"
 
 ############################## Directory Rules ##############################
 $(TEMP_DIR):
@@ -162,14 +169,19 @@ $(BUILD_DIR):
 KERNEL_DEPS := $(wildcard $(KERNEL_DIR)/*.h) $(wildcard $(KERNEL_DIR)/*.hpp)
 
 ifeq ($(NO_HLS),1)
-$(KERNEL_XO):
+$(KERNEL_XO) $(CHAIN_XO):
 	@test -f $@ || { echo "ERROR: Prebuilt kernel object not found: $@"; echo "Run 'make hls' or 'make all' first."; exit 1; }
 else
 $(KERNEL_XO): $(KERNEL_SRCS) $(KERNEL_DEPS) | $(TEMP_DIR)
-	$(VPP) $(VPP_FLAGS) -c -k $(KERNEL_NAME) --config $(KERNEL_CFG) --temp_dir $(TEMP_DIR) $(KERNEL_INC_FLAGS) -o $@ $(KERNEL_SRCS)
+	$(VPP) $(VPP_FLAGS) -c -k $(KERNEL_NAME) --hls.clock $(HLS_CLOCK):$(KERNEL_NAME) --config $(KERNEL_CFG) --temp_dir $(TEMP_DIR) $(KERNEL_INC_FLAGS) -o $@ $(KERNEL_SRCS)
+
+# same source file, second top function
+$(CHAIN_XO): $(KERNEL_SRCS) $(KERNEL_DEPS) | $(TEMP_DIR)
+	$(VPP) $(VPP_FLAGS) -c -k $(CHAIN_NAME) --hls.clock $(HLS_CLOCK):$(CHAIN_NAME) --config $(KERNEL_CFG) --temp_dir $(TEMP_DIR) $(KERNEL_INC_FLAGS) -o $@ $(KERNEL_SRCS)
 endif
 
-$(LINK_OUTPUT): $(KERNEL_XO) | $(BUILD_DIR)
+# both .xo go into the link ($^)
+$(LINK_OUTPUT): $(KERNEL_XO) $(CHAIN_XO) | $(BUILD_DIR)
 	$(VPP) $(VPP_FLAGS) -l --config $(LINK_CFG) --temp_dir $(TEMP_DIR) $(VPP_LDFLAGS) -o $@ $^
 
 $(FINAL_XCLBIN): $(LINK_OUTPUT) | $(BUILD_DIR)
@@ -178,7 +190,7 @@ $(FINAL_XCLBIN): $(LINK_OUTPUT) | $(BUILD_DIR)
 ############################## Host Rules ##############################
 HOST_OBJS := $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(HOST_SRCS))
 
-$(BUILD_DIR)/%.o: %.cpp $(wildcard $(KERNEL_DIR)/*.h) | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: %.cpp | $(BUILD_DIR)
 	mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(INC_FLAGS) -c -o $@ $<
 
@@ -241,6 +253,9 @@ report:
 	@cp -a $(BUILD_DIR)/$(HOST_DIR) .report_backup/$(BUILD_DIR)/ 2>/dev/null || true
 	@cp -a $(LINK_OUTPUT) .report_backup/$(BUILD_DIR)/ 2>/dev/null || true
 	@cp -a $(KERNEL_XO) .report_backup/$(TEMP_DIR)/ 2>/dev/null || true
+	@cp -a $(CHAIN_XO) .report_backup/$(TEMP_DIR)/ 2>/dev/null || true
+	@mkdir -p .report_backup/$(TEMP_DIR)/$(CHAIN_NAME)/$(CHAIN_NAME)/$(CHAIN_NAME)/solution/syn/report
+	@cp -a $(TEMP_DIR)/$(CHAIN_NAME)/$(CHAIN_NAME)/$(CHAIN_NAME)/solution/syn/report/csynth.rpt .report_backup/$(TEMP_DIR)/$(CHAIN_NAME)/$(CHAIN_NAME)/$(CHAIN_NAME)/solution/syn/report/ 2>/dev/null || true
 	@cp -a $(EMCONFIG_DIR)/emconfig.json .report_backup/$(TEMP_DIR)/ 2>/dev/null || true
 	@cp -a v++_$(KERNEL_NAME)*.log .report_backup/ 2>/dev/null || true
 	@cp -a -r $(TEMP_DIR)/reports .report_backup/$(TEMP_DIR)/ 2>/dev/null || true

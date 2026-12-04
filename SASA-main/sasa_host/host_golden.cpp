@@ -1,15 +1,15 @@
-// host_golden.cpp — HARDWARE correctness check of the kernel-internal ping-pong unikernel.
+// host_golden.cpp — HARDWARE correctness check of the 3-SLR temporal chain (24 PEs, on-device ping-pong).
 //
-// unikernel(buf0, buf1, total_iters): ONE launch does ceil(N/STAGE_COUNT) passes on-device,
-// alternating buf0->buf1 (even pass) / buf1->buf0 (odd pass). Result ends in buf1 if the
+// Kernels: unikernel (SLR0: HBM, ping-pong, PEs 0..7) -> jacobi_slr_1 (SLR1: PEs 8..15) -> jacobi_slr_2
+// (SLR2: PEs 16..23) -> back to unikernel, via AXI4-Stream (system.cfg stream_connect). ONE launch of the
+// three kernels does ceil(N/24) passes, alternating buf0->buf1 / buf1->buf0. Result ends in buf1 if the
 // pass count is odd, else in buf0.
 //
-// For N = 8, 16, 64, 256 (1, 2, 8, 32 passes):
+// For N = 1, 4, 8, 16, 64, 256 (1, 1, 1, 1, 3, 11 passes):
 //   1. fill BOTH buffers with a non-harmonic sawtooth field (real data, not zeros)
-//   2. run the kernel once with total_iters = N
-//   3. CPU golden = N plain 2D Jacobi sweeps on the same field
-//   4. compare kernel output row o with golden row o+N (each pass shifts by STAGE_COUNT rows),
-//      on the region that is NOT affected by the grid edges (see "verified window" below).
+//   2. run the three kernels once with total_iters = N
+//   3. CPU golden = N Jacobi sweeps on the same field
+//   4. compare kernel output row o with golden row o+N (each iteration shifts by 1 row)
 //
 // SASA overlap scheme: the buffers hold grid + halo for MAX_ITERS iterations, every pass keeps the halo
 // the next passes need. The golden uses the same row-major neighbour definition as the streaming stencil,
@@ -45,8 +45,8 @@ int main(int argc, char** argv){
   const int    W     = GRID_COLS;
   const size_t nbytes= NW * (DWIDTH/8);
 
-  printf("PP GOLDEN (hardware) | grid %dx%d | STAGE_COUNT=%d | buffer=%zu words (%zu bytes)\n",
-         GRID_ROWS, GRID_COLS, STAGE_COUNT, NW, nbytes);
+  printf("3-SLR PP GOLDEN (hardware) | grid %dx%d | %d stages/pass | buffer=%zu words (%zu bytes)\n",
+         GRID_ROWS, GRID_COLS, TOTAL_STAGES, NW, nbytes);
 
   xrt::device device(device_id);
   std::cout << "Device[" << device_id << "]: " << device.get_info<xrt::info::device::name>() << std::endl;
@@ -56,14 +56,21 @@ int main(int argc, char** argv){
   auto bo1 = xrt::bo(device, nbytes, krnl.group_id(1));
   auto p0 = bo0.map<INTERFACE_WIDTH*>();
   auto p1 = bo1.map<INTERFACE_WIDTH*>();
+  auto kc1  = xrt::kernel(device, uuid, "jacobi_slr:{jacobi_slr_1}");   // SLR1
+  auto kc2  = xrt::kernel(device, uuid, "jacobi_slr:{jacobi_slr_2}");   // SLR2
   auto run = xrt::run(krnl);
-  run.set_arg(0, bo0);
+  auto rc1 = xrt::run(kc1);
+  auto rc2 = xrt::run(kc2);
+  run.set_arg(0, bo0);                       // args 2,3 of unikernel are AXI streams: not set by the host
   run.set_arg(1, bo1);
+  rc1.set_arg(3, (unsigned)(1*STAGE_COUNT)); // stage_base: SLR1 = stages 8..15
+  rc2.set_arg(3, (unsigned)(2*STAGE_COUNT)); //             SLR2 = stages 16..23
 
-  // CPU golden: sweep once up to 256, keep snapshots at 8, 16, 64, 256
-  const unsigned NLIST[] = {8, 16, 64, 256};
+  // CPU golden: sweep once up to 256, keep snapshots at 1, 4, 8, 16, 64, 256
+  const unsigned NLIST[] = {1, 4, 8, 16, 64, 256};
+  const int NT = 6;
   std::vector<float> g((size_t)RIN*W), gn((size_t)RIN*W);
-  std::vector<std::vector<float>> snap(4);
+  std::vector<std::vector<float>> snap(NT);
   for (int r=0;r<RIN;r++) for (int c=0;c<W;c++) g[(size_t)r*W+c]=field(r,c);
   int si = 0;
   for (unsigned it=1; it<=256; it++){
@@ -75,13 +82,13 @@ int main(int argc, char** argv){
       gn[i]=(g[i]+g[i-1]+g[i+1]+g[i-W]+g[i+W])/5.0f;
     }
     g.swap(gn);
-    if (si<4 && it==NLIST[si]) { snap[si]=g; si++; }
+    if (si<NT && it==NLIST[si]) { snap[si]=g; si++; }
   }
 
   bool all_ok = true;
-  for (int t=0; t<4; t++){
+  for (int t=0; t<NT; t++){
     const unsigned N = NLIST[t];
-    const unsigned P = (N + STAGE_COUNT - 1) / STAGE_COUNT;
+    const unsigned P = (N + TOTAL_STAGES - 1) / TOTAL_STAGES;
 
     // 1. fill both buffers with the field, push to HBM
     for (size_t w=0; w<NW; w++){
@@ -92,9 +99,10 @@ int main(int argc, char** argv){
     bo0.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     bo1.sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
-    // 2. one launch = all P passes on-device
-    run.set_arg(2, N);
-    run.start(); run.wait();
+    // 2. one launch of the 3 kernels = all P passes on-device (consumers started first)
+    run.set_arg(4, N); rc1.set_arg(2, N); rc2.set_arg(2, N);
+    rc1.start(); rc2.start(); run.start();
+    run.wait(); rc2.wait(); rc1.wait();
     usleep(2000);
 
     // 3. read the buffer that holds the final pass
@@ -105,8 +113,8 @@ int main(int argc, char** argv){
     // 4. compare on the verified window, golden row = o + N
     const int r0 = 0, r1 = OROWS;          // WHOLE output grid: all 720 rows ...
     const int c0 = 0, c1 = W;              // ... and all 1024 columns
-    if ((N % STAGE_COUNT) != 0 || N > MAX_ITERS || OROWS + 2*(int)N > RIN) {
-      printf("  [SKIP] N=%u not supported by this build (needs multiple of %d and <= MAX_ITERS=%d)\n", N, STAGE_COUNT, MAX_ITERS);
+    if (N < 1 || N > MAX_ITERS || OROWS + 2*(int)N > RIN) {
+      printf("  [SKIP] N=%u not supported by this build (needs 1 <= N <= MAX_ITERS=%d)\n", N, MAX_ITERS);
       all_ok = false; continue;
     }
     const std::vector<float>& G = snap[t];
@@ -129,6 +137,6 @@ int main(int argc, char** argv){
              o, c, get_lane(rp[(size_t)o*BPR + c/16], c%16), G[(size_t)(o+N)*W + c]);
     }
   }
-  printf("\n==== %s ====\n", all_ok ? "PING-PONG HARDWARE GOLDEN PASSED (8/16/64/256)" : "PING-PONG HARDWARE GOLDEN FAILED");
+  printf("\n==== %s ====\n", all_ok ? "3-SLR PING-PONG HARDWARE GOLDEN PASSED (1/4/8/16/64/256)" : "PING-PONG HARDWARE GOLDEN FAILED");
   return all_ok ? 0 : 2;
 }
