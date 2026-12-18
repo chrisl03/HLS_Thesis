@@ -1,196 +1,118 @@
-// sasa_csim_tb.cpp — testbench of the 3-SLR temporal chain: unikernel (SLR0) + 2 x jacobi_slr (SLR1, SLR2).
+// sasa_csim_tb.cpp — csim/cosim testbench of the HLS port of SASA's Spatial_R codegen (15 groups = 3 CUs x 5 groups).
+// Build flags: -DTOTAL_ITERS=<N> (default 5); -DGRID_ROWS=60 -DITERATION=8 (same flags on kernel AND TB) for a
+//              fast small-grid cosim; -DSTRICT_BITEXACT: demand bit-identical results (no unsafe_math).
 //
-// Three modes (one file, chosen with a -D flag on the TB cflags):
-//
-//   (default)     SYSTEM csim. The three kernels run CONCURRENTLY as std::threads connected by hls::streams,
-//                 exactly like the stream_connect lines of system.cfg (unikernel.to_chain -> slr_1 -> slr_2 ->
-//                 unikernel.from_chain). Link with -pthread. csim only (cosim needs ONE top call).
-//
-//   -DCOSIM_IO    top = unikernel. Single thread, cosim-able. The TB first computes, with a pure C reference
-//                 (jacobi_chain x3, no top-function call), what SLR1/SLR2 would send back in every pass and
-//                 pre-fills from_chain with it. Then ONE call of unikernel. Checks: to_chain beats == reference
-//                 (within STREAM_TOL per lane), final grid == Jacobi golden (whole grid), all streams consumed.
-//
-//   -DCOSIM_SLR   top = jacobi_slr (stage_base 8 = the SLR1 instance). Single thread, cosim-able. Pre-fills
-//                 s_in with the reference output of stages 0..7, ONE call, checks s_out == reference output of
-//                 stages 8..15 (within STREAM_TOL per lane) and that s_in was fully consumed.
-//
-// In all modes the C reference / system result is also compared with the CPU Jacobi golden on the WHOLE grid.
-// Build flags: -DTOTAL_ITERS=<N> (1..MAX_ITERS); -DGRID_ROWS=64 -DMAX_ITERS=<M> for a small grid.
-// One pass = TOTAL_STAGES (24) iterations. Result ends in buf1 if the pass count is odd, else in buf0.
-// Vitis HLS hls::stream is thread-safe by default in csim (unless HLS_STREAM_THREAD_UNSAFE is defined).
+// The port keeps SASA's behaviour EXACTLY, so the TB checks the kernel against what SASA's code does
+// (model below), NOT against N Jacobi iterations:
+//   SASA's inter_kernel never swaps source/product (i % STAGE_COUNT == 0 is always true), so EVERY pass reads the
+//   original source_k and writes product_k from address 129 (TOP_APPEND+BOTTOM_APPEND) on. The pass with rem
+//   iterations left writes G + 129*(rem-1) words, G = PART_ROWS*64. Output word j of a pass is the stencil around
+//   source word j+64, written at address j+129. So at the end:
+//     product_k[t] = stencil(source_k, centre word t-65)   for 129 <= t < 129 + G + 129*(N-1)   (pass 0 wrote it)
+//     product_k[t] = initial value                         elsewhere (never written)
+//     source_k     = unchanged
+//   i.e. the result is ONE Jacobi iteration whatever N is. The TB also prints how far that is from N real
+//   iterations (0 for N=1, large for N>1): this is SASA's bug, kept on purpose.
+// Data: source_k = rows k*PART_ROWS.. of one global field (what Spatial_R part k needs), product_k = a marker.
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
 #include <vector>
-#include <hls_stream.h>
-#include <ap_axi_sdata.h>
+#include <algorithm>
 #include "JACOBI2D.h"
-#if !defined(COSIM_IO) && !defined(COSIM_SLR)
-#include <thread>
+#if GROUPS_PER_CU != 5
+#error "this TB calls unikernel with 5 groups per call"
 #endif
 
 #ifndef TOTAL_ITERS
-#define TOTAL_ITERS 16
+#define TOTAL_ITERS 5
 #endif
 
-typedef ap_axiu<DWIDTH, 0, 0, 0> AXIS_PKT;
-void unikernel(INTERFACE_WIDTH* buf0, INTERFACE_WIDTH* buf1,
-               hls::stream<AXIS_PKT>& to_chain, hls::stream<AXIS_PKT>& from_chain, uint32_t total_iters);
-void jacobi_slr(hls::stream<AXIS_PKT>& s_in, hls::stream<AXIS_PKT>& s_out, uint32_t total_iters, uint32_t stage_base);
-void jacobi_chain(hls::stream<INTERFACE_WIDTH>& source, hls::stream<INTERFACE_WIDTH>& product, int iters, int base);
+void unikernel(INTERFACE_WIDTH*, INTERFACE_WIDTH*, INTERFACE_WIDTH*, INTERFACE_WIDTH*, INTERFACE_WIDTH*, INTERFACE_WIDTH*, INTERFACE_WIDTH*, INTERFACE_WIDTH*, INTERFACE_WIDTH*, INTERFACE_WIDTH*, uint32_t iters);
 
 static inline void set_lane(INTERFACE_WIDTH& w, int k, float f){ uint32_t b; std::memcpy(&b,&f,4); w.range(k*32+31,k*32)=b; }
 static inline float get_lane(const INTERFACE_WIDTH& w, int k){ uint32_t b=(uint32_t)w.range(k*32+31,k*32); float f; std::memcpy(&f,&b,4); return f; }
 static inline float field(int r, int c){ return (float)(((r*GRID_COLS + c) % 997)) * 0.01f; }
-
-typedef std::vector<INTERFACE_WIDTH> Words;
-
-// run 8 PEs (global stages base..base+7) of a pass with `rem` iterations left, in C, on a word vector
-static Words chain_ref(const Words& in, int rem, int base){
-  hls::stream<INTERFACE_WIDTH> a, b;
-  for (size_t i=0;i<in.size();i++) a.write(in[i]);
-  jacobi_chain(a, b, rem, base);
-  Words out; while (!b.empty()) out.push_back(b.read());
-  return out;
-}
-static void push_axis(hls::stream<AXIS_PKT>& s, const Words& w){
-  for (size_t i=0;i<w.size();i++){ AXIS_PKT p; p.data=w[i]; p.keep=-1; p.strb=-1; p.last=(i+1==w.size()); s.write(p); }
-}
-// compare the beats left in an output stream with the expected words.
-// NOT bit-exact: the build uses config_compile -unsafe_math_optimizations, so the RTL may add the 5 terms in
-// a different order than C => last-bit float differences. A beat counts as wrong if any lane differs by more
-// than STREAM_TOL; the number of bit-identical beats and the max |difference| are printed for information.
-// -DSTRICT_BITEXACT (used when the kernel is synthesized WITHOUT -unsafe_math_optimizations): every beat must
-// be bit-identical to the C reference, no tolerance at all.
-static const double STREAM_TOL = 1e-3;
-static size_t check_axis(hls::stream<AXIS_PKT>& s, const Words& exp, const char* name){
-  size_t bad=0, n=0, exact=0; double mx=0;
-  while (!s.empty()){
-    AXIS_PKT p=s.read();
-    if (n<exp.size()){
-      if (p.data==exp[n]) exact++;
-      bool beat_bad=false;
-      for (int k=0;k<16;k++){ double d=std::fabs((double)get_lane(p.data,k)-(double)get_lane(exp[n],k)); if (!(d<=STREAM_TOL)) beat_bad=true; if (d>mx) mx=d; }
-#ifdef STRICT_BITEXACT
-      beat_bad = (p.data != exp[n]);
-#endif
-      if (beat_bad) bad++;
-    } else bad++;
-    n++;
-  }
-  if (n!=exp.size()) { printf("ERROR: %s carried %zu beats, expected %zu\n", name, n, exp.size()); bad++; }
-#ifdef STRICT_BITEXACT
-  printf("%s [STRICT bit-exact]: %zu beats (expected %zu) | max|diff|=%.3e | %zu beats NOT bit-identical\n",
-         name, n, exp.size(), mx, bad);
-#else
-  printf("%s: %zu beats (expected %zu) | max|diff|=%.3e | %zu beats over tol %.0e | %zu beats bit-identical\n",
-         name, n, exp.size(), mx, bad, STREAM_TOL, exact);
-#endif
-  return bad;
-}
+static const float MARK = -7.0f;                               // product_k initial value (never a stencil result here)
 
 int main(){
-  const int    BPR  = GRID_COLS / WIDTH_FACTOR;      // 64
-  const size_t NW   = MIDDLE_REGION;
-  const int    OROWS= PART_ROWS;                      // 720
-  const int    RIN  = (int)(NW / BPR);
-  const int    W    = GRID_COLS;
-  const unsigned total = TOTAL_ITERS;
-  const unsigned passes = (total + TOTAL_STAGES - 1) / TOTAL_STAGES;
-#if defined(COSIM_IO)
-  const char* mode = "COSIM_IO (top=unikernel)";
-#elif defined(COSIM_SLR)
-  const char* mode = "COSIM_SLR (top=jacobi_slr, stage_base=8)";
-#else
-  const char* mode = "SYSTEM (3 kernels as threads)";
-#endif
-  printf("3-SLR TB [%s] | grid %dx%d | %d PEs x %d kernels = %d stages/pass | total_iters=%u | passes=%u\n",
-         mode, GRID_ROWS, GRID_COLS, STAGE_COUNT, NUM_CHAINS, TOTAL_STAGES, total, passes);
-  bool geom_ok = (total >= 1) && (total <= MAX_ITERS) && (OROWS + 2*(int)total <= RIN);
+  const int    BPR = GRID_COLS / WIDTH_FACTOR;                 // 64 words per row
+  const size_t NW  = MIDDLE_REGION;                            // words per buffer
+  const int    K   = KERNEL_COUNT;
+  const int    PR  = GRID_ROWS / KERNEL_COUNT;                 // rows per group
+  const int    G   = GRID_COLS/WIDTH_FACTOR*PART_ROWS;         // words of one part
+  const int    APP = TOP_APPEND + BOTTOM_APPEND;               // 129
+  const unsigned N = TOTAL_ITERS;
+  const size_t WR_END = (size_t)APP + G + (size_t)APP*(N-1);   // first address NOT written
 
-  Words b0(NW), b1(NW);
-  for (size_t t=0;t<NW;t++){
-    INTERFACE_WIDTH w=0; int r=(int)(t/BPR), bc=(int)(t%BPR);
-    for (int k=0;k<16;k++) set_lane(w,k, field(r, bc*16+k));
-    b0[t]=w; b1[t]=w;                                 // both filled so halo is defined
+  printf("SASA SPATIAL_R (HLS port) TB | grid %dx%d | %d groups x %d rows | iters=%u | buffer=%zu words\n",
+         GRID_ROWS, GRID_COLS, K, PR, N, NW);
+  if (N < 1 || N > ITERATION || WR_END > NW) { printf("BAD GEOMETRY: need 1 <= iters <= ITERATION=%d\nTB FAILED\n", ITERATION); return 1; }
+
+  std::vector<std::vector<INTERFACE_WIDTH>> src(K, std::vector<INTERFACE_WIDTH>(NW)), prd(K, std::vector<INTERFACE_WIDTH>(NW));
+  for (int k = 0; k < K; k++) for (size_t t = 0; t < NW; t++){
+    INTERFACE_WIDTH a = 0, b = 0; int r = k*PR + (int)(t / BPR), bc = (int)(t % BPR);
+    for (int l = 0; l < 16; l++){ set_lane(a, l, field(r, bc*16 + l)); set_lane(b, l, MARK); }
+    src[k][t] = a; prd[k][t] = b;
   }
-  size_t stream_errors = 0;
+  std::vector<std::vector<INTERFACE_WIDTH>> src0 = src;      // copy of the input
 
-#if defined(COSIM_IO) || defined(COSIM_SLR)
-  // ---- pure C reference of all passes (same ping-pong as the kernel), recording every inter-kernel stream ----
-  Words r0 = b0, r1 = b1;
-  Words exp_to_chain, exp_slr1_out, exp_from_chain;     // all passes concatenated
-  for (unsigned p=0; p<passes; p++){
-    const int rem = (int)(total - p*TOTAL_STAGES);
-    Words& src = (p & 1u) ? r1 : r0;
-    Words& dst = (p & 1u) ? r0 : r1;
-    Words in(src.begin(), src.begin() + (GRID_COLS/WIDTH_FACTOR*PART_ROWS + (TOP_APPEND+BOTTOM_APPEND)*rem));
-    Words s0 = chain_ref(in, rem, 0);                  // SLR0 stages 0..7
-    Words s1 = chain_ref(s0, rem, 1*STAGE_COUNT);      // SLR1 stages 8..15
-    Words s2 = chain_ref(s1, rem, 2*STAGE_COUNT);      // SLR2 stages 16..23
-    exp_to_chain.insert(exp_to_chain.end(), s0.begin(), s0.end());
-    exp_slr1_out.insert(exp_slr1_out.end(), s1.begin(), s1.end());
-    exp_from_chain.insert(exp_from_chain.end(), s2.begin(), s2.end());
-    for (size_t i=0;i<s2.size();i++) dst[i]=s2[i];      // write-back (ping-pong)
-  }
-#endif
+  // the 3 CUs (on the FPGA they run at the same time; groups never exchange data, so calling them one after
+  // the other gives the same result)
+  for (int c = 0; c < NUM_CU; c++){ const int b = c*GROUPS_PER_CU;
+    unikernel(src[b+0].data(), prd[b+0].data(), src[b+1].data(), prd[b+1].data(), src[b+2].data(), prd[b+2].data(), src[b+3].data(), prd[b+3].data(), src[b+4].data(), prd[b+4].data(), N); }
 
-#if defined(COSIM_IO)
-  hls::stream<AXIS_PKT> to_chain("to_chain"), from_chain("from_chain");
-  push_axis(from_chain, exp_from_chain);               // what SLR2 would return, all passes
-  unikernel(b0.data(), b1.data(), to_chain, from_chain, total);   // the ONE top call
-  stream_errors += check_axis(to_chain, exp_to_chain, "to_chain (unikernel -> SLR1)");
-  if (!from_chain.empty()) { printf("ERROR: from_chain not fully consumed\n"); stream_errors++; }
-  const Words& res = (passes & 1u) ? b1 : b0;
-#elif defined(COSIM_SLR)
-  hls::stream<AXIS_PKT> s_in("s_in"), s_out("s_out");
-  push_axis(s_in, exp_to_chain);                       // what SLR0 sends, all passes
-  jacobi_slr(s_in, s_out, total, 1*STAGE_COUNT);       // the ONE top call
-  stream_errors += check_axis(s_out, exp_slr1_out, "s_out (SLR1 -> SLR2)");
-  if (!s_in.empty()) { printf("ERROR: s_in not fully consumed\n"); stream_errors++; }
-  const Words& res = (passes & 1u) ? r1 : r0;          // grid check below validates the C reference
+#ifdef STRICT_BITEXACT
+  const double TOL = 0.0;
 #else
-  // the three kernels, started together (consumers first, like the host does)
-  hls::stream<AXIS_PKT> s01("io->slr1"), s12("slr1->slr2"), s20("slr2->io");
-  std::thread k1([&]{ jacobi_slr(s01, s12, total, 1*STAGE_COUNT); });   // SLR1: stages 8..15
-  std::thread k2([&]{ jacobi_slr(s12, s20, total, 2*STAGE_COUNT); });   // SLR2: stages 16..23
-  unikernel(b0.data(), b1.data(), s01, s20, total);                     // SLR0: HBM + stages 0..7
-  k1.join(); k2.join();
-  if (!(s01.empty() && s12.empty() && s20.empty())) { printf("ERROR: beats left in the inter-kernel streams\n"); stream_errors++; }
-  const Words& res = (passes & 1u) ? b1 : b0;
+  const double TOL = 1e-2;     // -unsafe_math_optimizations may reorder the float adds in the RTL
 #endif
-
-  // golden: `total` Jacobi sweeps on the same field
-  std::vector<float> g((size_t)RIN*W), gn((size_t)RIN*W);
-  for (int r=0;r<RIN;r++) for (int c=0;c<W;c++) g[(size_t)r*W+c]=field(r,c);
-  for (unsigned it=0; it<total; it++){
-    for (int r=0;r<RIN;r++) for (int c=0;c<W;c++){
-      // row-major neighbours (same definition as the streaming kernel): left of col 0 is the last cell of
-      // the previous row, right of col 1023 is the first cell of the next row. Only the first/last BUFFER
-      // rows stay fixed; they are >= N rows away from every compared output cell.
-      if (r==0||r==RIN-1){ gn[(size_t)r*W+c]=g[(size_t)r*W+c]; continue; }
-      gn[(size_t)r*W+c]=(g[(size_t)r*W+c]+g[(size_t)r*W+c-1]+g[(size_t)r*W+c+1]
-                        +g[(size_t)(r-1)*W+c]+g[(size_t)(r+1)*W+c])/5.0f;
+  bool ok = true;
+  const long W = GRID_COLS;
+  for (int k = 0; k < K; k++){
+    // flat float view of the input of group k (row-major, 16 floats per word)
+    std::vector<float> s((size_t)NW*16);
+    for (size_t t = 0; t < NW; t++) for (int l = 0; l < 16; l++) s[t*16 + l] = get_lane(src0[k][t], l);
+    size_t src_changed = 0, bad_written = 0, bad_untouched = 0; double mx = 0;
+    for (size_t t = 0; t < NW; t++){
+      if (src[k][t] != src0[k][t]) src_changed++;
+      for (int l = 0; l < 16; l++){
+        float hw = get_lane(prd[k][t], l);
+        if (t >= (size_t)APP && t < WR_END){
+          long i = (long)(t - 65)*16 + l;                       // centre cell
+          float ref = (s[i] + s[i-1] + s[i+1] + s[i-W] + s[i+W]) / (float)5;   // same order as the PE
+          double e = std::fabs((double)hw - (double)ref); mx = std::max(mx, e);
+          if (TOL == 0.0 ? (hw != ref) : (e >= TOL)) bad_written++;
+        } else if (hw != MARK) bad_untouched++;
+      }
     }
-    g.swap(gn);
-  }
+    bool gk = (src_changed == 0) && (bad_written == 0) && (bad_untouched == 0);
+    ok &= gk;
+    printf("  group %d: [%s] product[%d..%zu) = 1 stencil step of source: %zu bad cells (max|err| %.3e) | rest untouched: %s | source unchanged: %s\n",
+           k, gk ? "PASS" : "FAIL", APP, WR_END, bad_written, mx, bad_untouched ? "NO" : "yes", src_changed ? "NO" : "yes");
 
-  // compare the WHOLE output grid: output row o == golden row o+N (each iteration shifts 1 row)
-  const int r0_ = 0, r1_ = OROWS, c0 = 0, c1 = W;
-  double sum=0, mx=0; size_t n=0;
-  if (geom_ok) for (int o=r0_;o<r1_;o++) for (int c=c0;c<c1;c++){
-    float hw = get_lane(res[(size_t)o*BPR + c/16], c%16);
-    double e=std::fabs((double)hw-(double)g[(size_t)(o+total)*W+c]);
-    sum+=e; mx=std::max(mx,e); n++;
+    // information only: distance from N REAL Jacobi iterations (interior rows of group 0's buffer)
+    if (k == 0){
+      const long R = (long)(NW / BPR);
+      std::vector<float> g(s.begin(), s.begin() + (size_t)R*W), gn(g.size());
+      for (unsigned it = 0; it < N; it++){
+        for (long i = 0; i < (long)g.size(); i++){
+          long r = i / W; if (r == 0 || r == R-1){ gn[i] = g[i]; continue; }
+          gn[i] = (g[i] + g[i-1] + g[i+1] + g[i-W] + g[i+W]) / 5.0f;
+        }
+        g.swap(gn);
+      }
+      double d = 0;
+      for (size_t t = APP; t < WR_END; t++) for (int l = 0; l < 16; l++){
+        long i = (long)(t - 65)*16 + l, r = i / W;
+        if (r >= (long)N + 1 && r < R - (long)N - 1) d = std::max(d, std::fabs((double)get_lane(prd[k][t], l) - (double)g[i]));
+      }
+      printf("  (info) group 0 vs %u REAL Jacobi iterations: max|diff| = %.3e  %s\n", N, d,
+             N == 1 ? "(N=1: should be ~0)" : "(N>1: SASA's code does only 1 iteration, kept as in SASA)");
+    }
   }
-  const double TOL = 1e-2;
-  bool ok = geom_ok && (stream_errors == 0) && (n > 0) && (mx < TOL);
-  printf("grid: rows[%d,%d) cols[%d,%d) = %zu cells | offset=%u | mean|err|=%.3e  max|err|=%.3e  (tol %.0e)%s\n",
-         r0_, r1_, c0, c1, n, total, n? sum/(double)n : 0.0, mx, TOL, geom_ok? "" : "  [BAD GEOMETRY: need 1 <= TOTAL_ITERS <= MAX_ITERS]");
-  if (n){ int o=(r0_+r1_)/2, c=(c0+c1)/2;
-    printf("sample (r%d,c%d): HW=%.5f G=%.5f\n", o, c, get_lane(res[(size_t)o*BPR + c/16], c%16), g[(size_t)(o+total)*W+c]); }
-  printf("\n%s\n", ok ? "3-SLR TB PASSED" : "3-SLR TB FAILED");
+  printf("\n%s\n", ok ? "SASA SPATIAL_R TB PASSED — the HLS port does exactly what SASA's code does, no deadlock"
+                      : "SASA SPATIAL_R TB FAILED");
   return ok ? 0 : 1;
 }
