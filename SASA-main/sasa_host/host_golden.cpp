@@ -1,28 +1,24 @@
-// host_golden.cpp — HARDWARE correctness check of the 3-SLR temporal chain (24 PEs, on-device ping-pong).
+// host_golden.cpp — HARDWARE check of the HLS port of SASA's Spatial_R codegen (COUNT=15, 3 CUs x 5 groups, 1 per SLR).
+// Group k = group k % 5 of CU unikernel_(k/5 + 1).
 //
-// Kernels: unikernel (SLR0: HBM, ping-pong, PEs 0..7) -> jacobi_slr_1 (SLR1: PEs 8..15) -> jacobi_slr_2
-// (SLR2: PEs 16..23) -> back to unikernel, via AXI4-Stream (system.cfg stream_connect). ONE launch of the
-// three kernels does ceil(N/24) passes, alternating buf0->buf1 / buf1->buf0. Result ends in buf1 if the
-// pass count is odd, else in buf0.
-//
-// For N = 1, 4, 8, 16, 64, 256 (1, 1, 1, 1, 3, 11 passes):
-//   1. fill BOTH buffers with a non-harmonic sawtooth field (real data, not zeros)
-//   2. run the three kernels once with total_iters = N
-//   3. CPU golden = N Jacobi sweeps on the same field
-//   4. compare kernel output row o with golden row o+N (each iteration shifts by 1 row)
-//
-// SASA overlap scheme: the buffers hold grid + halo for MAX_ITERS iterations, every pass keeps the halo
-// the next passes need. The golden uses the same row-major neighbour definition as the streaming stencil,
-// so the WHOLE 720 x 1024 output grid is compared, for every N.
+// The port keeps SASA's behaviour exactly, so the check is "the FPGA does what SASA's code does":
+//   SASA's inter_kernel never swaps source/product, so every pass reads the ORIGINAL source_k and writes
+//   product_k from address 129 on. At the end:
+//     product_k[t] = stencil(source_k, centre word t-65)  for 129 <= t < 129 + G + 129*(N-1),  G = PART_ROWS*64
+//     product_k[t] = what the host wrote before          elsewhere
+//     source_k     = unchanged
+//   = ONE Jacobi iteration, whatever N is. The program also prints the distance from N REAL iterations
+//   (information: 0 for N=1, large for N>1 = SASA's bug, kept on purpose).
+// Data: source_k = rows k*PART_ROWS.. of one global field (real data, not zeros), product_k = marker -7.0.
 //
 // Usage:  ./golden.exe <xclbin> [device_id]
 #include <iostream>
 #include <vector>
+#include <string>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
 #include <algorithm>
-#include <unistd.h>
 #include "JACOBI2D.h"
 
 #include <xrt/xrt_device.h>
@@ -32,111 +28,106 @@
 static inline void set_lane(INTERFACE_WIDTH& w, int k, float f){ uint32_t b; std::memcpy(&b,&f,4); w.range(k*32+31,k*32)=b; }
 static inline float get_lane(const INTERFACE_WIDTH& w, int k){ uint32_t b=(uint32_t)w.range(k*32+31,k*32); float f; std::memcpy(&f,&b,4); return f; }
 static inline float field(int r, int c){ return (float)(((r*GRID_COLS + c) % 997)) * 0.01f; }
+static const float MARK = -7.0f;
 
 int main(int argc, char** argv){
   if (argc < 2) { std::cerr << "Usage: " << argv[0] << " <xclbin> [device_id]\n"; return 1; }
   const std::string xclbin_path = argv[1];
   const unsigned device_id = (argc > 2) ? std::atoi(argv[2]) : 0;
 
-  const int    BPR   = GRID_COLS / WIDTH_FACTOR;     // 64 words per row
-  const size_t NW    = MIDDLE_REGION;                // words per buffer (grid + halo)
-  const int    OROWS = PART_ROWS;                    // 720 output rows
-  const int    RIN   = (int)(NW / BPR);              // 736 full rows in a buffer
-  const int    W     = GRID_COLS;
-  const size_t nbytes= NW * (DWIDTH/8);
+  const int    K   = KERNEL_COUNT;
+  const int    BPR = GRID_COLS / WIDTH_FACTOR;     // 64 words per row
+  const size_t NW  = MIDDLE_REGION;
+  const int    PR  = GRID_ROWS / KERNEL_COUNT;     // 180
+  const int    G   = GRID_COLS/WIDTH_FACTOR*PART_ROWS;
+  const int    APP = TOP_APPEND + BOTTOM_APPEND;   // 129
+  const long   W   = GRID_COLS;
+  const size_t nbytes = NW * (DWIDTH/8);
 
-  printf("3-SLR PP GOLDEN (hardware) | grid %dx%d | %d stages/pass | buffer=%zu words (%zu bytes)\n",
-         GRID_ROWS, GRID_COLS, TOTAL_STAGES, NW, nbytes);
+  printf("SASA SPATIAL_R (HLS port, 3 SLR) HARDWARE CHECK | grid %dx%d | %d groups x %d rows = %d CUs x %d | buffer=%zu words\n",
+         GRID_ROWS, GRID_COLS, K, PR, NUM_CU, GROUPS_PER_CU, NW);
 
   xrt::device device(device_id);
   std::cout << "Device[" << device_id << "]: " << device.get_info<xrt::info::device::name>() << std::endl;
   auto uuid = device.load_xclbin(xclbin_path);
-  auto krnl = xrt::kernel(device, uuid, "unikernel");
-  auto bo0 = xrt::bo(device, nbytes, krnl.group_id(0));
-  auto bo1 = xrt::bo(device, nbytes, krnl.group_id(1));
-  auto p0 = bo0.map<INTERFACE_WIDTH*>();
-  auto p1 = bo1.map<INTERFACE_WIDTH*>();
-  auto kc1  = xrt::kernel(device, uuid, "jacobi_slr:{jacobi_slr_1}");   // SLR1
-  auto kc2  = xrt::kernel(device, uuid, "jacobi_slr:{jacobi_slr_2}");   // SLR2
-  auto run = xrt::run(krnl);
-  auto rc1 = xrt::run(kc1);
-  auto rc2 = xrt::run(kc2);
-  run.set_arg(0, bo0);                       // args 2,3 of unikernel are AXI streams: not set by the host
-  run.set_arg(1, bo1);
-  rc1.set_arg(3, (unsigned)(1*STAGE_COUNT)); // stage_base: SLR1 = stages 8..15
-  rc2.set_arg(3, (unsigned)(2*STAGE_COUNT)); //             SLR2 = stages 16..23
-
-  // CPU golden: sweep once up to 256, keep snapshots at 1, 4, 8, 16, 64, 256
-  const unsigned NLIST[] = {1, 4, 8, 16, 64, 256};
-  const int NT = 6;
-  std::vector<float> g((size_t)RIN*W), gn((size_t)RIN*W);
-  std::vector<std::vector<float>> snap(NT);
-  for (int r=0;r<RIN;r++) for (int c=0;c<W;c++) g[(size_t)r*W+c]=field(r,c);
-  int si = 0;
-  for (unsigned it=1; it<=256; it++){
-    for (int r=0;r<RIN;r++) for (int c=0;c<W;c++){
-      size_t i=(size_t)r*W+c;
-      // row-major neighbours, same definition as the streaming kernel (left of col 0 = end of previous
-      // row, right of col 1023 = start of next row). Only first/last buffer rows stay fixed.
-      if (r==0||r==RIN-1){ gn[i]=g[i]; continue; }
-      gn[i]=(g[i]+g[i-1]+g[i+1]+g[i-W]+g[i+W])/5.0f;
-    }
-    g.swap(gn);
-    if (si<NT && it==NLIST[si]) { snap[si]=g; si++; }
+  std::vector<xrt::kernel> kr; std::vector<xrt::run> rn;
+  for (int c = 0; c < NUM_CU; c++) kr.emplace_back(device, uuid, "unikernel:{unikernel_" + std::to_string(c + 1) + "}");
+  std::vector<xrt::bo> bo; std::vector<INTERFACE_WIDTH*> p;     // a = 2k: source_k, a = 2k+1: product_k (group k)
+  for (int a = 0; a < 2*K; a++){
+    const int k = a / 2, c = k / GROUPS_PER_CU, g = k % GROUPS_PER_CU;
+    bo.emplace_back(device, nbytes, kr[c].group_id(2*g + a % 2)); p.push_back(bo[a].map<INTERFACE_WIDTH*>());
+  }
+  for (int c = 0; c < NUM_CU; c++){
+    rn.emplace_back(kr[c]);
+    for (int g = 0; g < GROUPS_PER_CU; g++){ const int k = c*GROUPS_PER_CU + g; rn[c].set_arg(2*g, bo[2*k]); rn[c].set_arg(2*g + 1, bo[2*k + 1]); }
   }
 
+  // input of every group (flat floats) for the model
+  std::vector<std::vector<float>> s(K, std::vector<float>(NW*16));
+  for (int k = 0; k < K; k++) for (size_t t = 0; t < NW; t++) for (int l = 0; l < 16; l++)
+    s[k][t*16 + l] = field(k*PR + (int)(t / BPR), (int)(t % BPR)*16 + l);
+
+  const unsigned NLIST[] = {1, 4, 16, 64, 256};
   bool all_ok = true;
-  for (int t=0; t<NT; t++){
-    const unsigned N = NLIST[t];
-    const unsigned P = (N + TOTAL_STAGES - 1) / TOTAL_STAGES;
+  for (unsigned N : NLIST){
+    const size_t WR_END = (size_t)APP + G + (size_t)APP*(N-1);
+    if (N > ITERATION || WR_END > NW) { printf("  [SKIP] N=%u > ITERATION=%d\n", N, ITERATION); all_ok = false; continue; }
 
-    // 1. fill both buffers with the field, push to HBM
-    for (size_t w=0; w<NW; w++){
-      INTERFACE_WIDTH v=0; int r=(int)(w/BPR), bc=(int)(w%BPR);
-      for (int k=0;k<16;k++) set_lane(v,k, field(r, bc*16+k));
-      p0[w]=v; p1[w]=v;
-    }
-    bo0.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-    bo1.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-
-    // 2. one launch of the 3 kernels = all P passes on-device (consumers started first)
-    run.set_arg(4, N); rc1.set_arg(2, N); rc2.set_arg(2, N);
-    rc1.start(); rc2.start(); run.start();
-    run.wait(); rc2.wait(); rc1.wait();
-    usleep(2000);
-
-    // 3. read the buffer that holds the final pass
-    auto& rbo = (P & 1u) ? bo1 : bo0;
-    auto* rp  = (P & 1u) ? p1  : p0;
-    rbo.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-
-    // 4. compare on the verified window, golden row = o + N
-    const int r0 = 0, r1 = OROWS;          // WHOLE output grid: all 720 rows ...
-    const int c0 = 0, c1 = W;              // ... and all 1024 columns
-    if (N < 1 || N > MAX_ITERS || OROWS + 2*(int)N > RIN) {
-      printf("  [SKIP] N=%u not supported by this build (needs 1 <= N <= MAX_ITERS=%d)\n", N, MAX_ITERS);
-      all_ok = false; continue;
-    }
-    const std::vector<float>& G = snap[t];
-    double sum=0, mx=0; size_t n=0;
-    if (r1 > r0 && c1 > c0){
-      for (int o=r0; o<r1; o++) for (int c=c0; c<c1; c++){
-        float hw = get_lane(rp[(size_t)o*BPR + c/16], c%16);
-        double e = std::fabs((double)hw - (double)G[(size_t)(o+N)*W + c]);
-        sum+=e; mx=std::max(mx,e); n++;
+    for (int k = 0; k < K; k++){
+      for (size_t t = 0; t < NW; t++){
+        INTERFACE_WIDTH a = 0, b = 0;
+        for (int l = 0; l < 16; l++){ set_lane(a, l, s[k][t*16 + l]); set_lane(b, l, MARK); }
+        p[2*k][t] = a; p[2*k+1][t] = b;
       }
+      bo[2*k].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      bo[2*k+1].sync(XCL_BO_SYNC_BO_TO_DEVICE);
     }
-    const double TOL = 1e-2;
-    bool ok = (n > 0) && (mx < TOL);
-    all_ok &= ok;
-    printf("  [%s] N=%3u (%2u passes, result in buf%d) | window rows [%d,%d) cols [%d,%d) = %zu cells | mean|err|=%.3e max|err|=%.3e\n",
-           ok?"PASS":"FAIL", N, P, (P&1u)?1:0, r0, r1, c0, c1, n, n? sum/(double)n : 0.0, mx);
-    if (n){
-      int o=(r0+r1)/2, c=(c0+c1)/2;
-      printf("         sample (row %d, col %d): HW=%.6f  golden=%.6f\n",
-             o, c, get_lane(rp[(size_t)o*BPR + c/16], c%16), G[(size_t)(o+N)*W + c]);
+    for (int c = 0; c < NUM_CU; c++) rn[c].set_arg(2*GROUPS_PER_CU, N);
+    for (int c = 0; c < NUM_CU; c++) rn[c].start();
+    for (int c = 0; c < NUM_CU; c++) rn[c].wait();
+
+    bool okN = true;
+    printf("  N=%3u:\n", N);
+    for (int k = 0; k < K; k++){
+      bo[2*k].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+      bo[2*k+1].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+      size_t src_changed = 0, bad_written = 0, bad_untouched = 0; double mx = 0;
+      for (size_t t = 0; t < NW; t++) for (int l = 0; l < 16; l++){
+        if (get_lane(p[2*k][t], l) != s[k][t*16 + l]) src_changed++;
+        float hw = get_lane(p[2*k+1][t], l);
+        if (t >= (size_t)APP && t < WR_END){
+          long i = (long)(t - 65)*16 + l;
+          float ref = (s[k][i] + s[k][i-1] + s[k][i+1] + s[k][i-W] + s[k][i+W]) / (float)5;   // same order as the PE
+          double e = std::fabs((double)hw - (double)ref); mx = std::max(mx, e);
+          if (e >= 1e-2) bad_written++;
+        } else if (hw != MARK) bad_untouched++;
+      }
+      bool gk = (src_changed == 0) && (bad_written == 0) && (bad_untouched == 0);
+      okN &= gk;
+      printf("    group %d: [%s] product[%d..%zu) = 1 stencil step: %zu bad (max|err| %.3e) | rest untouched: %s | source unchanged: %s\n",
+             k, gk ? "PASS" : "FAIL", APP, WR_END, bad_written, mx, bad_untouched ? "NO" : "yes", src_changed ? "NO" : "yes");
     }
+    // information: group 0 vs N REAL Jacobi iterations (interior rows of its buffer)
+    {
+      const long R = (long)(NW / BPR);
+      std::vector<float> g(s[0].begin(), s[0].begin() + (size_t)R*W), gn(g.size());
+      for (unsigned it = 0; it < N; it++){
+        for (long i = 0; i < (long)g.size(); i++){
+          long r = i / W; if (r == 0 || r == R-1){ gn[i] = g[i]; continue; }
+          gn[i] = (g[i] + g[i-1] + g[i+1] + g[i-W] + g[i+W]) / 5.0f;
+        }
+        g.swap(gn);
+      }
+      double d = 0;
+      for (size_t t = APP; t < WR_END; t++) for (int l = 0; l < 16; l++){
+        long i = (long)(t - 65)*16 + l, r = i / W;
+        if (r >= (long)N + 1 && r < R - (long)N - 1) d = std::max(d, std::fabs((double)get_lane(p[1][t], l) - (double)g[i]));
+      }
+      printf("    (info) group 0 vs %u REAL Jacobi iterations: max|diff| = %.3e %s\n", N, d,
+             N == 1 ? "(N=1: ~0)" : "(N>1: SASA's code does only 1 iteration)");
+    }
+    all_ok &= okN;
   }
-  printf("\n==== %s ====\n", all_ok ? "3-SLR PING-PONG HARDWARE GOLDEN PASSED (1/4/8/16/64/256)" : "PING-PONG HARDWARE GOLDEN FAILED");
+  printf("\n==== %s ====\n", all_ok ? "HARDWARE == SASA's CODE (N = 1/4/16/64/256)" : "HARDWARE CHECK FAILED");
   return all_ok ? 0 : 2;
 }

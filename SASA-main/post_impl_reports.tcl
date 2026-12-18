@@ -1,5 +1,6 @@
-# Vitis/Vivado post-route reporting for the Versal GEMM implementation.
-# Invoked by: prop=run.impl_1.STEPS.ROUTE_DESIGN.TCL.POST=./post_route_utilization.tcl
+# Vitis/Vivado post-route reporting (originally for the Versal GEMM implementation; used here for the
+# SASA JACOBI2D kernels on Alveo U55C).
+# Invoked by (system.cfg): prop=run.impl_1.STEPS.POST_ROUTE_PHYS_OPT_DESIGN.TCL.POST=./post_impl_reports.tcl
 # Uses the *already open* routed, full-system design; no open_project/open_run.
 # Reports go to _x.<target>.<platform>/reports/link/post_impl/.
 # Existing reports/link/utilization.rpt is preserved for compatibility.
@@ -13,9 +14,10 @@
 #   3 = B: targeted debugging / optimization
 #   4 = C: potentially verbose specialist diagnostics
 # To override from the shell: POST_IMPL_TIER=1 make all_strategies
-# NOTE: This hook is BEFORE post-route physical optimization, if enabled.
+# NOTE: hooked on ROUTE_DESIGN it runs BEFORE post-route physical optimization; our system.cfg hooks it
+#       on POST_ROUTE_PHYS_OPT_DESIGN instead, so the reports describe the final design.
 
-set REPORT_TIER 2
+set REPORT_TIER 2   ;# tier 2 = default (adds SLR utilization: SLR fill + SLL crossings of the k2k streams)
 if {[info exists ::env(POST_IMPL_TIER)]} {
     set candidate $::env(POST_IMPL_TIER)
     if {[string is integer -strict $candidate] && $candidate >= 1 && $candidate <= 4} {
@@ -97,9 +99,9 @@ run_report 1 route_status.rpt        {report_route_status}
 run_report 1 timing_setup_summary.rpt {report_timing_summary -delay_type max -max_paths 10}
 # 3. Full device (including platform) resources: DSPFP32, LUT, FF, BRAM, URAM.
 run_report 1 utilization.rpt         {report_utilization -hierarchical}
-# 3b. Same, only our kernels (unikernel, jacobi_slr_*), down to PE / fadd / fdiv level. Easier to read.
+# 3b. Same, only our kernels (unikernel / unikernel_N CUs, jacobi_slr_*), down to PE / fadd / fdiv level. Easier to read.
 #     Cells are looked up first (inside catch, so a lookup problem can never fail the implementation).
-if {[catch {set ::kernel_cells [get_cells -hierarchical -regexp -filter {NAME =~ ".*/(unikernel|jacobi_slr_[0-9]+)"}]}]} {
+if {[catch {set ::kernel_cells [get_cells -hierarchical -regexp -filter {NAME =~ ".*/(unikernel(_[0-9]+)?|jacobi_slr_[0-9]+)"}]}]} {
     set ::kernel_cells {}
 }
 if {[llength $::kernel_cells] > 0} {

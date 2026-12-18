@@ -1,20 +1,26 @@
-// host.cpp — throughput sweep of the 3-SLR temporal chain (24 PEs, on-device ping-pong).
+// host.cpp — XRT port of SASA's generated host.cpp (Spatial_R, COUNT=15) + an iteration sweep.
 //
-// unikernel (SLR0) + jacobi_slr_1 (SLR1) + jacobi_slr_2 (SLR2), connected by AXI4-Stream. ONE launch of the
-// three kernels performs all ceil(total_iters/24) passes internally (buf0<->buf1), no per-pass host work.
-// Timed: from starting the 3 kernels until all 3 have finished.
+// SASA's host (TAPA): 30 buffers of MIDDLE_REGION words (source_k / product_k, k = 0..14), all ZERO, one
+// tapa::invoke(unikernel, ..., iter = ITERATION), prints the kernel time. No correctness check.
+// 3-SLR port: the 15 groups are 3 CUs (unikernel_1..3, one per SLR) of 5 groups each. Group k is
+// group g = k % 5 of CU k / 5. Same 30 zero buffers on their HBM channels (system.cfg).
+// One measurement = start the 3 CUs, wait for all 3. Throughput = GRID_ROWS*GRID_COLS*N / time.
+// Correctness (= "does what SASA's code does") is checked separately by host_golden.cpp.
 //
-// Throughput = GRID_ROWS*GRID_COLS*total_iters / time. Data is zeros (timing is data-independent);
-// correctness is checked separately by host_golden.cpp.
-//
-// Usage:  ./sasa_host.exe <xclbin> [device_id] [bench_iters] [N]   (N given: run only that iteration count)
+// Usage:  ./sasa_host.exe <xclbin> [device_id] [bench_iters] [N] [rev|only1|par]
+//         N given: run only that iteration count; "rev": start the CUs in reverse order (unikernel_3 first);
+//         "only1": start ONLY unikernel_1 (test: is the first CU slower only because the others are being started?
+//         the GCells/s printed then count only CU1's 5 groups as if they were the whole grid, so ignore them);
+//         "par": the 3 start() calls are made from 3 threads released at the same moment (instead of one after the other)
 #include <iostream>
 #include <vector>
+#include <string>
 #include <cstdint>
 #include <chrono>
 #include <algorithm>
 #include <numeric>
-#include <unistd.h>
+#include <thread>
+#include <atomic>
 #include "JACOBI2D.h"
 
 #include <xrt/xrt_device.h>
@@ -27,62 +33,82 @@ int main(int argc, char** argv) {
   const unsigned device_id   = (argc > 2) ? std::atoi(argv[2]) : 0;
   const unsigned bench_iters = (argc > 3) ? std::atoi(argv[3]) : 20;
   const unsigned WARMUP      = 2;
+  const bool     REV         = (argc > 5) && std::string(argv[5]) == "rev";   // start order: CU3, CU2, CU1
+  const bool     ONLY1       = (argc > 5) && std::string(argv[5]) == "only1"; // start only CU1 (diagnostic)
+  const int      NSTART      = ONLY1 ? 1 : NUM_CU;                            // how many CUs are started
+  const bool     PAR         = (argc > 5) && std::string(argv[5]) == "par";   // start the CUs from parallel threads
   using clk = std::chrono::high_resolution_clock;
 
-  const unsigned STAGE  = STAGE_COUNT;
-  const size_t   NW     = MIDDLE_REGION;
-  const size_t   nbytes = NW * (DWIDTH / 8);
-
-  printf("JACOBI2D 3-SLR ping-pong bench | grid %dx%d | %d stages/pass | MIDDLE_REGION=%zu words | bench=%u\n",
-         GRID_ROWS, GRID_COLS, TOTAL_STAGES, NW, bench_iters);
+  const size_t NW     = MIDDLE_REGION;
+  const size_t nbytes = NW * (DWIDTH / 8);
+  printf("midle_region = %d\n", MIDDLE_REGION);                 // as SASA's host prints it
+  printf("JACOBI2D Spatial_R (SASA codegen, HLS port, 3 SLR) bench | grid %dx%d | %d groups = %d CUs x %d | buffers for ITERATION=%d | bench=%u\n",
+         GRID_ROWS, GRID_COLS, KERNEL_COUNT, NUM_CU, GROUPS_PER_CU, ITERATION, bench_iters);
+  printf("CU start order: %s\n", ONLY1 ? "ONLY unikernel_1 (only1, diagnostic: GCells/s below are not meaningful)"
+                                 : PAR ? "all 3 from parallel threads (par)"
+                                 : REV ? "unikernel_3, unikernel_2, unikernel_1 (rev)" : "unikernel_1, unikernel_2, unikernel_3");
 
   xrt::device device(device_id);
   std::cout << "Device[" << device_id << "]: " << device.get_info<xrt::info::device::name>() << std::endl;
   auto uuid = device.load_xclbin(xclbin_path);
-  auto krnl = xrt::kernel(device, uuid, "unikernel");
 
-  auto bo0 = xrt::bo(device, nbytes, krnl.group_id(0));
-  auto bo1 = xrt::bo(device, nbytes, krnl.group_id(1));
-  { auto a = bo0.map<INTERFACE_WIDTH*>(); auto b = bo1.map<INTERFACE_WIDTH*>();
-    for (size_t i = 0; i < NW; i++) { a[i] = 0; b[i] = 0; } }
-  bo0.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-  bo1.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-
-  auto kc1 = xrt::kernel(device, uuid, "jacobi_slr:{jacobi_slr_1}");   // SLR1
-  auto kc2 = xrt::kernel(device, uuid, "jacobi_slr:{jacobi_slr_2}");   // SLR2
-  auto run = xrt::run(krnl);
-  auto rc1 = xrt::run(kc1);
-  auto rc2 = xrt::run(kc2);
-  run.set_arg(0, bo0);                       // args 2,3 of unikernel are AXI streams: not set by the host
-  run.set_arg(1, bo1);
-  rc1.set_arg(3, (unsigned)(1*STAGE_COUNT)); // stage_base SLR1
-  rc2.set_arg(3, (unsigned)(2*STAGE_COUNT)); // stage_base SLR2
+  // per CU: args 0..9 = source_0, product_0, ..., source_4, product_4 (its 5 groups) ; arg 10 = iters
+  std::vector<xrt::kernel> kr; std::vector<xrt::run> rn; std::vector<xrt::bo> bo;   // bo[2k], bo[2k+1]: group k
+  for (int c = 0; c < NUM_CU; c++) kr.emplace_back(device, uuid, "unikernel:{unikernel_" + std::to_string(c + 1) + "}");
+  for (int k = 0; k < KERNEL_COUNT; k++) {
+    const int c = k / GROUPS_PER_CU, g = k % GROUPS_PER_CU;
+    for (int s = 0; s < 2; s++) {
+      bo.emplace_back(device, nbytes, kr[c].group_id(2*g + s));   // this CU's port -> its HBM channel
+      auto p = bo.back().map<INTERFACE_WIDTH*>();
+      for (size_t i = 0; i < NW; i++) p[i] = 0;                    // SASA: vector<INTERFACE_WIDTH>(MIDDLE_REGION) = zeros
+      bo.back().sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    }
+  }
+  for (int c = 0; c < NUM_CU; c++) {
+    rn.emplace_back(kr[c]);
+    for (int g = 0; g < GROUPS_PER_CU; g++) {
+      const int k = c*GROUPS_PER_CU + g;
+      rn[c].set_arg(2*g, bo[2*k]);
+      rn[c].set_arg(2*g + 1, bo[2*k + 1]);
+    }
+  }
 
   auto run_one = [&](unsigned N)->double {
-    run.set_arg(4, N); rc1.set_arg(2, N); rc2.set_arg(2, N);
+    for (int c = 0; c < NUM_CU; c++) rn[c].set_arg(2*GROUPS_PER_CU, N);
     auto t0 = clk::now();
-    rc1.start(); rc2.start(); run.start();
-    run.wait(); rc2.wait(); rc1.wait();
+    if (PAR) {
+      // 3 threads wait on one flag; when it is set they all call start() at (almost) the same time
+      std::atomic<int> ready(0); std::atomic<bool> go(false);
+      std::vector<std::thread> th;
+      for (int c = 0; c < NUM_CU; c++)
+        th.emplace_back([&, c]{ ready++; while (!go.load(std::memory_order_acquire)) {} rn[c].start(); });
+      while (ready.load() < NUM_CU) {}
+      t0 = clk::now();                                              // time from the release of the threads
+      go.store(true, std::memory_order_release);
+      for (auto& t : th) t.join();
+    } else {
+      for (int i = 0; i < NSTART; i++) rn[REV ? NUM_CU - 1 - i : i].start();
+    }
+    for (int c = 0; c < NSTART; c++) rn[c].wait();
     auto t1 = clk::now();
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
   };
 
-  std::vector<unsigned> ITER_LIST = { 1, 4, 8, 16, 64, 256 };   // SASA figure points (1/4/16/64/256) + 8
+  std::vector<unsigned> ITER_LIST = { 1, 4, 16, 64, 256 };         // SASA figure points
   if (argc > 4) ITER_LIST = { (unsigned)std::atoi(argv[4]) };     // optional 4th arg: only this N
 
-  printf("\n==== ping-pong throughput (one launch per N, avg of %u) ====\n", bench_iters);
-  printf("  iter | passes |   avg ms   |  best ms   | GCells/s(avg) | GCells/s(best)\n");
-  printf("  -----+--------+------------+------------+---------------+---------------\n");
+  printf("\n==== Spatial_R throughput (one launch of the %d CUs per N, avg of %u) ====\n", NUM_CU, bench_iters);
+  printf("  iter |   avg ms   |  best ms   | GCells/s(avg) | GCells/s(best)\n");
+  printf("  -----+------------+------------+---------------+---------------\n");
   for (unsigned N : ITER_LIST) {
+    if (N < 1 || N > ITERATION) { printf("  %4u | skipped: needs 1 <= N <= ITERATION=%d\n", N, ITERATION); continue; }
     for (unsigned w = 0; w < WARMUP; ++w) run_one(N);
     std::vector<double> ms; ms.reserve(bench_iters);
     for (unsigned i = 0; i < bench_iters; ++i) ms.push_back(run_one(N));
     double avg = std::accumulate(ms.begin(), ms.end(), 0.0) / ms.size();
     double best= *std::min_element(ms.begin(), ms.end());
     double cells = (double)GRID_ROWS * (double)GRID_COLS * (double)N;
-    unsigned passes = (N + TOTAL_STAGES - 1) / TOTAL_STAGES;
-    printf("  %4u | %6u | %10.4f | %10.4f | %13.3f | %13.3f\n",
-           N, passes, avg, best, cells/(avg/1e3)/1e9, cells/(best/1e3)/1e9);
+    printf("  %4u | %10.4f | %10.4f | %13.3f | %13.3f\n", N, avg, best, cells/(avg/1e3)/1e9, cells/(best/1e3)/1e9);
   }
   std::cout << "\nProgram end" << std::endl;
   return 0;
