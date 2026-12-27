@@ -1,16 +1,16 @@
-// host.cpp — XRT port of SASA's generated host.cpp (Spatial_R, COUNT=15) + an iteration sweep.
+// host.cpp — XRT port of SASA's generated host.cpp (Spatial_S, COUNT=15) + an iteration sweep.
 //
 // SASA's host (TAPA): 30 buffers of MIDDLE_REGION words (source_k / product_k, k = 0..14), all ZERO, one
 // tapa::invoke(unikernel, ..., iter = ITERATION), prints the kernel time. No correctness check.
-// 3-SLR port: the 15 groups are 3 CUs (unikernel_1..3, one per SLR) of 5 groups each. Group k is
-// group g = k % 5 of CU k / 5. Same 30 zero buffers on their HBM channels (system.cfg).
-// One measurement = start the 3 CUs, wait for all 3. Throughput = GRID_ROWS*GRID_COLS*N / time.
+// 3-SLR port: the chain of 15 groups is 3 kernels of 5 groups, one per SLR: unikernel_top (groups 0..4),
+// unikernel_mid (5..9), unikernel_bot (10..14), linked by AXI4-Stream (system.cfg). Group k is group g = k % 5
+// of kernel k / 5. Same 30 zero buffers on their HBM channels (system.cfg).
+// One measurement = start the 3 kernels, wait for all 3. Throughput = GRID_ROWS*GRID_COLS*N / time.
+// The 3 kernels exchange halo rows, so they only finish if ALL 3 are started (no "only1" test here).
 // Correctness (= "does what SASA's code does") is checked separately by host_golden.cpp.
 //
-// Usage:  ./sasa_host.exe <xclbin> [device_id] [bench_iters] [N] [rev|only1|par]
-//         N given: run only that iteration count; "rev": start the CUs in reverse order (unikernel_3 first);
-//         "only1": start ONLY unikernel_1 (test: is the first CU slower only because the others are being started?
-//         the GCells/s printed then count only CU1's 5 groups as if they were the whole grid, so ignore them);
+// Usage:  ./sasa_host.exe <xclbin> [device_id] [bench_iters] [N] [rev|par]
+//         N given: run only that iteration count; "rev": start the kernels in reverse order (unikernel_bot first);
 //         "par": the 3 start() calls are made from 3 threads released at the same moment (instead of one after the other)
 #include <iostream>
 #include <vector>
@@ -33,32 +33,32 @@ int main(int argc, char** argv) {
   const unsigned device_id   = (argc > 2) ? std::atoi(argv[2]) : 0;
   const unsigned bench_iters = (argc > 3) ? std::atoi(argv[3]) : 20;
   const unsigned WARMUP      = 2;
-  const bool     REV         = (argc > 5) && std::string(argv[5]) == "rev";   // start order: CU3, CU2, CU1
-  const bool     ONLY1       = (argc > 5) && std::string(argv[5]) == "only1"; // start only CU1 (diagnostic)
-  const int      NSTART      = ONLY1 ? 1 : NUM_CU;                            // how many CUs are started
-  const bool     PAR         = (argc > 5) && std::string(argv[5]) == "par";   // start the CUs from parallel threads
+  const bool     REV         = (argc > 5) && std::string(argv[5]) == "rev";   // start order: bot, mid, top
+  const int      NSTART      = NUM_CU;                                        // all 3 kernels are always started
+  const bool     PAR         = (argc > 5) && std::string(argv[5]) == "par";   // start the 3 kernels from parallel threads
   using clk = std::chrono::high_resolution_clock;
 
   const size_t NW     = MIDDLE_REGION;
   const size_t nbytes = NW * (DWIDTH / 8);
   printf("midle_region = %d\n", MIDDLE_REGION);                 // as SASA's host prints it
-  printf("JACOBI2D Spatial_R (SASA codegen, HLS port, 3 SLR) bench | grid %dx%d | %d groups = %d CUs x %d | buffers for ITERATION=%d | bench=%u\n",
+  printf("JACOBI2D Spatial_S (SASA codegen, HLS port, 3 SLR) bench | grid %dx%d | %d groups = %d kernels x %d | buffers for ITERATION=%d | bench=%u\n",
          GRID_ROWS, GRID_COLS, KERNEL_COUNT, NUM_CU, GROUPS_PER_CU, ITERATION, bench_iters);
-  printf("CU start order: %s\n", ONLY1 ? "ONLY unikernel_1 (only1, diagnostic: GCells/s below are not meaningful)"
-                                 : PAR ? "all 3 from parallel threads (par)"
-                                 : REV ? "unikernel_3, unikernel_2, unikernel_1 (rev)" : "unikernel_1, unikernel_2, unikernel_3");
+  printf("kernel start order: %s\n", PAR ? "all 3 from parallel threads (par)"
+                                     : REV ? "unikernel_bot, unikernel_mid, unikernel_top (rev)" : "unikernel_top, unikernel_mid, unikernel_bot");
 
   xrt::device device(device_id);
   std::cout << "Device[" << device_id << "]: " << device.get_info<xrt::info::device::name>() << std::endl;
   auto uuid = device.load_xclbin(xclbin_path);
 
-  // per CU: args 0..9 = source_0, product_0, ..., source_4, product_4 (its 5 groups) ; arg 10 = iters
+  // per kernel: args 0..9 = source_0, product_0, ..., source_4, product_4 (its 5 groups) ; arg 10 = iters ;
+  // then its AXI4-Stream ports (connected by v++, not set by the host)
+  const char* KNAME[NUM_CU] = { "unikernel_top", "unikernel_mid", "unikernel_bot" };
   std::vector<xrt::kernel> kr; std::vector<xrt::run> rn; std::vector<xrt::bo> bo;   // bo[2k], bo[2k+1]: group k
-  for (int c = 0; c < NUM_CU; c++) kr.emplace_back(device, uuid, "unikernel:{unikernel_" + std::to_string(c + 1) + "}");
+  for (int c = 0; c < NUM_CU; c++) kr.emplace_back(device, uuid, KNAME[c]);
   for (int k = 0; k < KERNEL_COUNT; k++) {
     const int c = k / GROUPS_PER_CU, g = k % GROUPS_PER_CU;
     for (int s = 0; s < 2; s++) {
-      bo.emplace_back(device, nbytes, kr[c].group_id(2*g + s));   // this CU's port -> its HBM channel
+      bo.emplace_back(device, nbytes, kr[c].group_id(2*g + s));   // this kernel's port -> its HBM channel
       auto p = bo.back().map<INTERFACE_WIDTH*>();
       for (size_t i = 0; i < NW; i++) p[i] = 0;                    // SASA: vector<INTERFACE_WIDTH>(MIDDLE_REGION) = zeros
       bo.back().sync(XCL_BO_SYNC_BO_TO_DEVICE);
@@ -97,7 +97,7 @@ int main(int argc, char** argv) {
   std::vector<unsigned> ITER_LIST = { 1, 4, 16, 64, 256 };         // SASA figure points
   if (argc > 4) ITER_LIST = { (unsigned)std::atoi(argv[4]) };     // optional 4th arg: only this N
 
-  printf("\n==== Spatial_R throughput (one launch of the %d CUs per N, avg of %u) ====\n", NUM_CU, bench_iters);
+  printf("\n==== Spatial_S throughput (one launch of the %d kernels per N, avg of %u) ====\n", NUM_CU, bench_iters);
   printf("  iter |   avg ms   |  best ms   | GCells/s(avg) | GCells/s(best)\n");
   printf("  -----+------------+------------+---------------+---------------\n");
   for (unsigned N : ITER_LIST) {
@@ -108,6 +108,7 @@ int main(int argc, char** argv) {
     double avg = std::accumulate(ms.begin(), ms.end(), 0.0) / ms.size();
     double best= *std::min_element(ms.begin(), ms.end());
     double cells = (double)GRID_ROWS * (double)GRID_COLS * (double)N;
+    
     printf("  %4u | %10.4f | %10.4f | %13.3f | %13.3f\n", N, avg, best, cells/(avg/1e3)/1e9, cells/(best/1e3)/1e9);
   }
   std::cout << "\nProgram end" << std::endl;

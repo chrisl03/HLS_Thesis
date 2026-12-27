@@ -1,7 +1,9 @@
 #
-# SASA JACOBI2D Spatial_R on Alveo U55C: Vitis HLS port of the SASA codegen output (COUNT=15), 3-SLR placement:
-# the 15 groups (1 I/O + 1 PE each, code unchanged) as 3 CUs of a 5-group kernel, one CU per SLR (what TAPA's
-# floorplanning does for SASA). sasa_src/unikernel.cpp -> unikernel.xo -> unikernel.xclbin, 30 m_axi on HBM[0..29].
+# SASA JACOBI2D Spatial_S on Alveo U55C: Vitis HLS port of the SASA codegen output (COUNT=15, BOARDER=streaming),
+# 3-SLR placement: the chain of 15 groups (1 I/O + 1 PE each, code unchanged) as 3 kernels of 5 groups, one per SLR
+# (what TAPA's floorplanning does for SASA), linked by AXI4-Stream (stream_connect in system.cfg):
+#   sasa_src/unikernel.cpp -> unikernel_top.xo + unikernel_mid.xo + unikernel_bot.xo -> unikernel.xclbin,
+#   30 m_axi on HBM[0..29].
 #
 
 SHELL := /bin/bash
@@ -38,8 +40,10 @@ EDGE_COMMON_SW ?= ${EDGE_COMMON_SW_PATH}/xilinx-versal-common-v2023.2
 SYSROOT_PATH ?= /opt/petalinux/2023.2
 SYSROOT      ?= $(SYSROOT_PATH)/sysroots/cortexa72-cortexa53-xilinx-linux
 
-# IMPORTANT: must match the top function names in unikernel.cpp
+# name of the xclbin (unikernel.xclbin, as before)
 KERNEL_NAME ?= unikernel
+# IMPORTANT: must match the 3 top function names in unikernel.cpp (one .xo each)
+KERNEL_NAMES := unikernel_top unikernel_mid unikernel_bot
 # HLS clock given per kernel on the command line (no clock= line in hls.cfg, see hls.cfg)
 HLS_CLOCK   ?= 225000000
 
@@ -66,7 +70,7 @@ XSA := $(call device2xsa,$(DEVICE))
 TEMP_DIR  := ./_x.$(TARGET).$(XSA)
 BUILD_DIR := ./build_dir.$(TARGET).$(XSA)
 
-KERNEL_XO := $(TEMP_DIR)/$(KERNEL_NAME).xo
+KERNEL_XOS := $(patsubst %,$(TEMP_DIR)/%.xo,$(KERNEL_NAMES))
 DFX_RP_XSA := $(dir $(DEVICE))/hw/rp.xsa
 
 ifneq ($(wildcard $(DFX_RP_XSA)),)
@@ -96,7 +100,7 @@ VPP_FLAGS += -t $(TARGET) --platform $(DEVICE) --save-temps --optimize 2 --repor
 ifneq ($(TARGET), hw)
 VPP_FLAGS += -g
 endif
-# kernel clock of the LINK (all CUs: unikernel_1..unikernel_4). Without it v++ keeps the
+# kernel clock of the LINK (all 3 kernels). Without it v++ keeps the
 # platform default 300 MHz ([clock] defaultFreqHz in system.cfg was not applied).
 VPP_LDFLAGS += --kernel_frequency 225
 KERNEL_INC_FLAGS += -I$(KERNEL_DIR)
@@ -152,8 +156,8 @@ all_no_hls:
 host: $(EXECUTABLE)
 build: check-vitis $(BINARY_CONTAINERS)
 xclbin: build
-hls: check-vitis check-devices $(KERNEL_XO)
-	@echo "INFO: HLS compile complete -> $(KERNEL_XO)"
+hls: check-vitis check-devices $(KERNEL_XOS)
+	@echo "INFO: HLS compile complete -> $(KERNEL_XOS)"
 
 ############################## Directory Rules ##############################
 $(TEMP_DIR):
@@ -164,15 +168,16 @@ $(BUILD_DIR):
 ############################## Kernel Rules ##############################
 KERNEL_DEPS := $(wildcard $(KERNEL_DIR)/*.h) $(wildcard $(KERNEL_DIR)/*.hpp)
 
+# one v++ -c per kernel (same source file, different top: -k unikernel_top / _mid / _bot)
 ifeq ($(NO_HLS),1)
-$(KERNEL_XO):
+$(KERNEL_XOS):
 	@test -f $@ || { echo "ERROR: Prebuilt kernel object not found: $@"; echo "Run 'make hls' or 'make all' first."; exit 1; }
 else
-$(KERNEL_XO): $(KERNEL_SRCS) $(KERNEL_DEPS) | $(TEMP_DIR)
-	$(VPP) $(VPP_FLAGS) -c -k $(KERNEL_NAME) --hls.clock $(HLS_CLOCK):$(KERNEL_NAME) --config $(KERNEL_CFG) --temp_dir $(TEMP_DIR) $(KERNEL_INC_FLAGS) -o $@ $(KERNEL_SRCS)
+$(TEMP_DIR)/%.xo: $(KERNEL_SRCS) $(KERNEL_DEPS) | $(TEMP_DIR)
+	$(VPP) $(VPP_FLAGS) -c -k $* --hls.clock $(HLS_CLOCK):$* --config $(KERNEL_CFG) --temp_dir $(TEMP_DIR) $(KERNEL_INC_FLAGS) -o $@ $(KERNEL_SRCS)
 endif
 
-$(LINK_OUTPUT): $(KERNEL_XO) | $(BUILD_DIR)
+$(LINK_OUTPUT): $(KERNEL_XOS) | $(BUILD_DIR)
 	$(VPP) $(VPP_FLAGS) -l --config $(LINK_CFG) --temp_dir $(TEMP_DIR) $(VPP_LDFLAGS) -o $@ $^
 
 $(FINAL_XCLBIN): $(LINK_OUTPUT) | $(BUILD_DIR)
@@ -236,20 +241,20 @@ report:
 	@echo " Backing up requested reports and outputs..."
 	@echo "========================================================="
 	@mkdir -p .report_backup/$(TEMP_DIR)/link/int
-	@mkdir -p .report_backup/$(TEMP_DIR)/$(KERNEL_NAME)/$(KERNEL_NAME)/$(KERNEL_NAME)/solution/syn/report
+	@for k in $(KERNEL_NAMES); do mkdir -p .report_backup/$(TEMP_DIR)/$$k/$$k/$$k/solution/syn/report; done
 	@cp -a $(KERNEL_NAME).xclbin .report_backup/ 2>/dev/null || true
 	@mkdir -p .report_backup/$(BUILD_DIR)
 	@cp -a $(FINAL_XCLBIN) .report_backup/$(BUILD_DIR)/ 2>/dev/null || true
 	@cp -a $(EXECUTABLE) .report_backup/ 2>/dev/null || true
 	@cp -a $(BUILD_DIR)/$(HOST_DIR) .report_backup/$(BUILD_DIR)/ 2>/dev/null || true
 	@cp -a $(LINK_OUTPUT) .report_backup/$(BUILD_DIR)/ 2>/dev/null || true
-	@cp -a $(KERNEL_XO) .report_backup/$(TEMP_DIR)/ 2>/dev/null || true
+	@cp -a $(KERNEL_XOS) .report_backup/$(TEMP_DIR)/ 2>/dev/null || true
 	@cp -a $(EMCONFIG_DIR)/emconfig.json .report_backup/$(TEMP_DIR)/ 2>/dev/null || true
-	@cp -a v++_$(KERNEL_NAME)*.log .report_backup/ 2>/dev/null || true
+	@cp -a v++_*.log .report_backup/ 2>/dev/null || true
 	@cp -a -r $(TEMP_DIR)/reports .report_backup/$(TEMP_DIR)/ 2>/dev/null || true
 	@cp -a -r $(TEMP_DIR)/logs .report_backup/$(TEMP_DIR)/ 2>/dev/null || true
 	@cp -a $(TEMP_DIR)/link/int/$(KERNEL_NAME).xclbin.info .report_backup/$(TEMP_DIR)/link/int/ 2>/dev/null || true
-	@cp -a $(TEMP_DIR)/$(KERNEL_NAME)/$(KERNEL_NAME)/$(KERNEL_NAME)/solution/syn/report/csynth.rpt .report_backup/$(TEMP_DIR)/$(KERNEL_NAME)/$(KERNEL_NAME)/$(KERNEL_NAME)/solution/syn/report/ 2>/dev/null || true
+	@for k in $(KERNEL_NAMES); do cp -a $(TEMP_DIR)/$$k/$$k/$$k/solution/syn/report/csynth.rpt .report_backup/$(TEMP_DIR)/$$k/$$k/$$k/solution/syn/report/ 2>/dev/null || true; done
 	@$(MAKE) cleanall
 	@cp -a .report_backup/$(KERNEL_NAME).xclbin ./ 2>/dev/null || true
 	@mkdir -p $(BUILD_DIR)
