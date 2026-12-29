@@ -1,4 +1,6 @@
 // host.cpp — throughput sweep of the 3-SLR temporal chain (24 PEs, on-device ping-pong).
+// PAIRS: 24 PEs in pairs, no intermediate division: even stage = sum of the 5 points (no /5),
+//        odd stage = sum / 25 (fdiv_by_25). 2 iterations = 8 fadd + 1 division. N must be even.
 //
 // unikernel (SLR0) + jacobi_slr_1 (SLR1) + jacobi_slr_2 (SLR2), connected by AXI4-Stream. ONE launch of the
 // three kernels performs all ceil(total_iters/24) passes internally (buf0<->buf1), no per-pass host work.
@@ -8,6 +10,7 @@
 // correctness is checked separately by host_golden.cpp.
 //
 // Usage:  ./sasa_host.exe <xclbin> [device_id] [bench_iters] [N]   (N given: run only that iteration count)
+//         PAIRS: an odd N is rounded up to N+1 by the kernels (and counted as N+1 here)
 #include <iostream>
 #include <vector>
 #include <cstdint>
@@ -67,13 +70,14 @@ int main(int argc, char** argv) {
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
   };
 
-  std::vector<unsigned> ITER_LIST = { 1, 4, 8, 16, 64, 256 };   // SASA figure points (1/4/16/64/256) + 8
+  std::vector<unsigned> ITER_LIST = { 2, 4, 8, 16, 64, 256 };   // SASA figure points (1/4/16/64/256) + 8; PAIRS: 2 instead of 1
   if (argc > 4) ITER_LIST = { (unsigned)std::atoi(argv[4]) };     // optional 4th arg: only this N
 
   printf("\n==== ping-pong throughput (one launch per N, avg of %u) ====\n", bench_iters);
   printf("  iter | passes |   avg ms   |  best ms   | GCells/s(avg) | GCells/s(best)\n");
   printf("  -----+--------+------------+------------+---------------+---------------\n");
   for (unsigned N : ITER_LIST) {
+    if (N & 1u) { printf("  (N=%u is odd: the kernels do %u iterations)\n", N, N + 1); N++; }   // PAIRS: even N only
     for (unsigned w = 0; w < WARMUP; ++w) run_one(N);
     std::vector<double> ms; ms.reserve(bench_iters);
     for (unsigned i = 0; i < bench_iters; ++i) ms.push_back(run_one(N));

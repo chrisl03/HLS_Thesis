@@ -1,11 +1,13 @@
 // host_golden.cpp — HARDWARE correctness check of the 3-SLR temporal chain (24 PEs, on-device ping-pong).
+// PAIRS: 24 PEs in pairs, no intermediate division: even stage = sum of the 5 points (no /5),
+//        odd stage = sum / 25 (fdiv_by_25). 2 iterations = 8 fadd + 1 division. N must be even.
 //
 // Kernels: unikernel (SLR0: HBM, ping-pong, PEs 0..7) -> jacobi_slr_1 (SLR1: PEs 8..15) -> jacobi_slr_2
 // (SLR2: PEs 16..23) -> back to unikernel, via AXI4-Stream (system.cfg stream_connect). ONE launch of the
 // three kernels does ceil(N/24) passes, alternating buf0->buf1 / buf1->buf0. Result ends in buf1 if the
 // pass count is odd, else in buf0.
 //
-// For N = 1, 4, 8, 16, 64, 256 (1, 1, 1, 1, 3, 11 passes):
+// For N = 2, 4, 8, 16, 64, 256 (1, 1, 1, 1, 3, 11 passes):
 //   1. fill BOTH buffers with a non-harmonic sawtooth field (real data, not zeros)
 //   2. run the three kernels once with total_iters = N
 //   3. CPU golden = N Jacobi sweeps on the same field
@@ -66,8 +68,8 @@ int main(int argc, char** argv){
   rc1.set_arg(3, (unsigned)(1*STAGE_COUNT)); // stage_base: SLR1 = stages 8..15
   rc2.set_arg(3, (unsigned)(2*STAGE_COUNT)); //             SLR2 = stages 16..23
 
-  // CPU golden: sweep once up to 256, keep snapshots at 1, 4, 8, 16, 64, 256
-  const unsigned NLIST[] = {1, 4, 8, 16, 64, 256};
+  // CPU golden: sweep once up to 256, keep snapshots at 2, 4, 8, 16, 64, 256 (PAIRS: even N only)
+  const unsigned NLIST[] = {2, 4, 8, 16, 64, 256};
   const int NT = 6;
   std::vector<float> g((size_t)RIN*W), gn((size_t)RIN*W);
   std::vector<std::vector<float>> snap(NT);
@@ -137,6 +139,6 @@ int main(int argc, char** argv){
              o, c, get_lane(rp[(size_t)o*BPR + c/16], c%16), G[(size_t)(o+N)*W + c]);
     }
   }
-  printf("\n==== %s ====\n", all_ok ? "3-SLR PING-PONG HARDWARE GOLDEN PASSED (1/4/8/16/64/256)" : "PING-PONG HARDWARE GOLDEN FAILED");
+  printf("\n==== %s ====\n", all_ok ? "3-SLR PING-PONG HARDWARE GOLDEN PASSED (2/4/8/16/64/256)" : "PING-PONG HARDWARE GOLDEN FAILED");
   return all_ok ? 0 : 2;
 }
