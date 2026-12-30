@@ -2,10 +2,11 @@
 //   unikernel  (SLR0): HBM read -> PEs 0..7  -> axis to_chain ... axis from_chain -> HBM write, PASS_LOOP / ping-pong
 //   jacobi_slr (SLR1, SLR2; same .xo, 2 instances): axis in -> PEs stage_base..stage_base+7 -> axis out
 // One pass = TOTAL_STAGES (24) iterations. PEs whose global stage >= iterations left in the pass forward the data unchanged.
-// NO INTERMEDIATE DIVISION: the PEs work in pairs. Even global stage: sum of the 5 points, NO /5 (= 5 x Jacobi value).
-//   Odd global stage: sum of the 5 (scaled) points / 25 = Jacobi value again (fdiv_by_25, bit-identical to / 25.0f).
-//   2 iterations = 8 fadd + 1 division instead of 8 fadd + 2. Same 24 PEs, windows, streams, halo scheme.
-//   total_iters must be even (odd is rounded up, see unikernel): only the output of an odd stage is a valid grid.
+// QUADS, NO INTERMEDIATE DIVISION: the PEs work in groups of 4. Global stages 4j, 4j+1, 4j+2: sum of the 5 points,
+//   NO /5 (values = 5, 25, 125 x the Jacobi values). Global stage 4j+3: sum / 625 = Jacobi value again (fdiv_by_625,
+//   bit-identical to / 625.0f). 4 iterations = 16 fadd + 1 division instead of 16 fadd + 4. Same 24 PEs, windows,
+//   streams, halo scheme. 8 stages per kernel = 2 quads, so every kernel output is a valid grid.
+//   total_iters must be a multiple of 4 (else rounded up, see unikernel): only the output of a 4j+3 stage is a valid grid.
 #include <hls_stream.h>
 #include <ap_axi_sdata.h>
 #ifndef __SYNTHESIS__
@@ -67,12 +68,13 @@ static float fdiv_by_5(float x)
   return out.f;
 }
 
-// Bit-exact IEEE-754 x / 25.0f (round-to-nearest-even), same idea as fdiv_by_5 (generic fdiv core: ~715 LUT, 0 DSP).
-// Checked against x / 25.0f on ALL 2^32 float inputs: 0 mismatches (normals, subnormals, +-0, +-inf; NaN stays NaN).
-//   q = floor(m * 2^s / 25) = (m * 0x28F5C29) >> (30 - s)   exact, since 25 * 0x28F5C29 = 2^30 + 1 and m * 2^s < 2^30
-//   normal result: s = k = 4 or 5 (q in [2^23, 2^24)); subnormal result: s = exp - 1 (exp 0: s = 0)
-//   r = m * 2^s - 25q in [0,24] -> only its 5 low bits are needed; round up iff r >= 13 (25 is odd: no ties)
-static float fdiv_by_25(float x)
+// Bit-exact IEEE-754 x / 625.0f (round-to-nearest-even), same idea as fdiv_by_5 (generic fdiv core: ~715 LUT, 0 DSP).
+// Checked against x / 625.0f on ALL 2^32 float inputs: 0 mismatches (normals, subnormals, +-0, +-inf; NaN stays NaN).
+//   q = floor(m * 2^s / 625) = (m * 0xD1B71759) >> (41 - s)   exact, since 625 * 0xD1B71759 = 2^41 + 73 and
+//       m * 2^s < 2^34, so the error m * 2^s * 73 / 2^41 < 1 never reaches the next integer
+//   normal result: s = k = 9 or 10 (q in [2^23, 2^24)); subnormal result: s = exp - 1 (exp 0: s = 0)
+//   r = m * 2^s - 625q in [0,624] -> only its 10 low bits are needed; round up iff r >= 313 (625 is odd: no ties)
+static float fdiv_by_625(float x)
 {
   #pragma HLS INLINE
   union { float f; uint32_t u; } in, out;
@@ -86,32 +88,37 @@ static float fdiv_by_25(float x)
     return out.f;
   }
   ap_uint<24> m = (ap_uint<1>(exp != 0), frac);  // hidden bit: 0 for zero/subnormal
-  bool ge = (m >= ap_uint<24>(0xC80000));        // normal m: m >= 25*2^19 -> k = 4, else k = 5
-  ap_uint<3> k = ge ? ap_uint<3>(4) : ap_uint<3>(5);
-  ap_uint<3> s;
+  bool ge = (m >= ap_uint<24>(0x9C4000));        // normal m: m >= 625*2^14 -> k = 9, else k = 10
+  ap_uint<4> k = ge ? ap_uint<4>(9) : ap_uint<4>(10);
+  ap_uint<4> s;
   ap_uint<8> base;                               // exponent field - 1 of a normal result (0: subnormal result)
   if (exp > k) { s = k; base = exp - k - 1; }
-  else         { s = (exp == 0) ? ap_uint<3>(0) : ap_uint<3>(exp - 1); base = 0; }
-  // m * 0x28F5C29 = m * ((0x147 << 17) + 0x15C29); low 17 bits of the second product are never needed
-  ap_uint<41> p_lo = m * ap_uint<17>(0x15C29);
-  ap_uint<33> p_hi = m * ap_uint<9>(0x147);
+  else         { s = (exp == 0) ? ap_uint<4>(0) : ap_uint<4>(exp - 1); base = 0; }
+  // m * 0xD1B71759 = m * ((0x68DB << 17) + 0x11759); low 17 bits of the second product are never needed
+  ap_uint<41> p_lo = m * ap_uint<17>(0x11759);
+  ap_uint<39> p_hi = m * ap_uint<15>(0x68DB);
   #pragma HLS BIND_OP variable=p_lo op=mul impl=dsp
   #pragma HLS BIND_OP variable=p_hi op=mul impl=dsp
-  ap_uint<34> prod_hi = p_hi + (p_lo >> 17);
+  ap_uint<40> prod_hi = p_hi + (p_lo >> 17);
   ap_uint<26> q;
-  switch ((int)s) {                              // q = prod_hi >> (13 - s)
-    case 0:  q = prod_hi(33, 13); break;
-    case 1:  q = prod_hi(33, 12); break;
-    case 2:  q = prod_hi(33, 11); break;
-    case 3:  q = prod_hi(33, 10); break;
-    case 4:  q = prod_hi(33,  9); break;
-    default: q = prod_hi(33,  8); break;
+  switch ((int)s) {                              // q = prod_hi >> (24 - s)
+    case 0:  q = prod_hi(39, 24); break;
+    case 1:  q = prod_hi(39, 23); break;
+    case 2:  q = prod_hi(39, 22); break;
+    case 3:  q = prod_hi(39, 21); break;
+    case 4:  q = prod_hi(39, 20); break;
+    case 5:  q = prod_hi(39, 19); break;
+    case 6:  q = prod_hi(39, 18); break;
+    case 7:  q = prod_hi(39, 17); break;
+    case 8:  q = prod_hi(39, 16); break;
+    case 9:  q = prod_hi(39, 15); break;
+    default: q = prod_hi(39, 14); break;
   }
-  ap_uint<5> m5   = m(4, 0);
-  ap_uint<5> q5   = q(4, 0);
-  ap_uint<5> num5 = m5 << s;
-  ap_uint<5> r    = num5 - ((q5 << 4) + (q5 << 3) + q5);   // r = (m*2^s - 25q) mod 32, r in [0,24]
-  bool round_up = (r >= 13);
+  ap_uint<10> m10  = m(9, 0);
+  ap_uint<10> q10  = q(9, 0);
+  ap_uint<10> num  = m10 << s;
+  ap_uint<10> r    = num - ((q10 << 9) + (q10 << 6) + (q10 << 5) + (q10 << 4) + q10);   // (m*2^s - 625q) mod 1024
+  bool round_up = (r >= 313);
   ap_uint<31> mag = (ap_uint<31>(base) << 23) + q + ap_uint<31>(round_up);   // carry of q+1 goes into the exponent
   out.u = (uint32_t)(sign, mag);
   return out.f;
@@ -128,17 +135,17 @@ static float JACOBI2D_stencil_kernel(float source_0_1, float source_0_0,
 } // stencil kernel definition
 // (the original kernel above is not used by the PEs any more: see the two below)
 
-// even stage: sum of the 5 points, NO division (result = 5 x the Jacobi value), same order of the additions
+// stages 4j, 4j+1, 4j+2: sum of the 5 points, NO division (scaled values), same order of the additions
 static float JACOBI2D_sum_kernel(float source_0_1, float source_0_0,
   float source_m1_0, float source_1_0, float source_0_m1)
 {
   return (source_0_0 + source_0_m1 + source_0_1 + source_m1_0 + source_1_0);
 }
-// odd stage: the 5 inputs are 5 x Jacobi values, so (sum) / 25 = one Jacobi step on the real values
-static float JACOBI2D_div25_kernel(float source_0_1, float source_0_0,
+// stage 4j+3: the 5 inputs are 125 x Jacobi values, so (sum) / 625 = one Jacobi step on the real values
+static float JACOBI2D_div625_kernel(float source_0_1, float source_0_0,
   float source_m1_0, float source_1_0, float source_0_m1)
 {
-  return fdiv_by_25(source_0_0 + source_0_m1 + source_0_1 + source_m1_0 + source_1_0);
+  return fdiv_by_625(source_0_0 + source_0_m1 + source_0_1 + source_m1_0 + source_1_0);
 }
 
 void JACOBI2D_start(hls::stream<INTERFACE_WIDTH>& source, 
@@ -240,7 +247,7 @@ void JACOBI2D_start(hls::stream<INTERFACE_WIDTH>& source,
   return;
 } // stencil kernel definition
 
-template<bool DIV25>   // false: even stage (sum, no /5), true: odd stage (/25)
+template<bool DIV625>  // false: stage 4j..4j+2 (sum, no /5), true: stage 4j+3 (/625)
 void JACOBI2D_mid(hls::stream<INTERFACE_WIDTH>& source, 
   hls::stream<INTERFACE_WIDTH>& product, int iters, int base, int stage_off)
 {
@@ -312,9 +319,9 @@ void JACOBI2D_mid(hls::stream<INTERFACE_WIDTH>& source,
         source_0_m1[k] = *((float*)(&temp_source_0_m1));
 
         // skip is always false here (skipped stages take the SKIP_COPY branch above): no select mux
-        float result;                            // DIV25: odd stage (/25), else even stage (sum only)
-        if (DIV25) result = JACOBI2D_div25_kernel(source_0_1[k], source_0_0[k], source_m1_0[k], source_1_0[k], source_0_m1[k]);
-        else       result = JACOBI2D_sum_kernel(source_0_1[k], source_0_0[k], source_m1_0[k], source_1_0[k], source_0_m1[k]);
+        float result;                            // DIV625: stage 4j+3 (/625), else sum only
+        if (DIV625) result = JACOBI2D_div625_kernel(source_0_1[k], source_0_0[k], source_m1_0[k], source_1_0[k], source_0_m1[k]);
+        else        result = JACOBI2D_sum_kernel(source_0_1[k], source_0_0[k], source_m1_0[k], source_1_0[k], source_0_m1[k]);
         out_temp.range(idx_k+31, idx_k) = *((uint32_t *)(&result));
       }
       product.write(out_temp);
@@ -413,7 +420,7 @@ void JACOBI2D_end(hls::stream<INTERFACE_WIDTH>& source,
         source_0_m1[k] = *((float*)(&temp_source_0_m1));
 
         // skip is always false here (skipped stages take the SKIP_COPY branch above): no select mux
-        float result = JACOBI2D_div25_kernel(source_0_1[k], source_0_0[k], source_m1_0[k], source_1_0[k], source_0_m1[k]);
+        float result = JACOBI2D_div625_kernel(source_0_1[k], source_0_0[k], source_m1_0[k], source_1_0[k], source_0_m1[k]);
         out_temp.range(idx_k+31, idx_k) = *((uint32_t *)(&result));
       }
       product.write(out_temp);
@@ -452,14 +459,14 @@ void jacobi_chain(hls::stream<INTERFACE_WIDTH>& source, hls::stream<INTERFACE_WI
   #pragma HLS STREAM variable=t4 depth=256
   #pragma HLS STREAM variable=t5 depth=256
   #pragma HLS STREAM variable=t6 depth=256
-  JACOBI2D_start(source, t0, iters, base, 0);          // even stage: sum (base is a multiple of 8: even)
-  JACOBI2D_mid<true >(t0, t1, iters, base, 1);           // odd: /25
-  JACOBI2D_mid<false>(t1, t2, iters, base, 2);
-  JACOBI2D_mid<true >(t2, t3, iters, base, 3);
+  JACOBI2D_start(source, t0, iters, base, 0);          // stage 4j:   sum (base is a multiple of 8)
+  JACOBI2D_mid<false>(t0, t1, iters, base, 1);           // stage 4j+1: sum
+  JACOBI2D_mid<false>(t1, t2, iters, base, 2);           // stage 4j+2: sum
+  JACOBI2D_mid<true >(t2, t3, iters, base, 3);           // stage 4j+3: /625
   JACOBI2D_mid<false>(t3, t4, iters, base, 4);
-  JACOBI2D_mid<true >(t4, t5, iters, base, 5);
+  JACOBI2D_mid<false>(t4, t5, iters, base, 5);
   JACOBI2D_mid<false>(t5, t6, iters, base, 6);
-  JACOBI2D_end(t6, product, iters, base, 7);             // odd: /25 (the kernel output is always a valid grid)
+  JACOBI2D_end(t6, product, iters, base, 7);             // stage 4j+3: /625 (the kernel output is always a valid grid)
 }
 
 // read the pass input from b0 (even pass) or b1 (odd pass) — each loop has ONE fixed bundle
@@ -548,9 +555,9 @@ void unikernel(INTERFACE_WIDTH* buf0, INTERFACE_WIDTH* buf1,
   #pragma HLS INTERFACE s_axilite port=total_iters
   #pragma HLS INTERFACE s_axilite port=return
 
-  // NO INTERMEDIATE DIVISION: only odd stages give a valid grid, so the count must be even: odd is rounded up (N=1 -> 2)
+  // QUADS: only a 4j+3 stage gives a valid grid, so the count must be a multiple of 4: else rounded up (N=1 -> 4)
   // (same rounding in jacobi_slr, so the stream lengths of the 3 kernels always match: no deadlock)
-  total_iters = (total_iters + 1u) & ~1u;
+  total_iters = (total_iters + 3u) & ~3u;
   unsigned int passes = (total_iters + TOTAL_STAGES - 1) / TOTAL_STAGES;
   PASS_LOOP:
   for (unsigned int p = 0; p < passes; p++){
@@ -578,7 +585,7 @@ void jacobi_slr(hls::stream<AXIS_PKT>& s_in, hls::stream<AXIS_PKT>& s_out, uint3
   #pragma HLS INTERFACE s_axilite port=stage_base
   #pragma HLS INTERFACE s_axilite port=return
 
-  total_iters = (total_iters + 1u) & ~1u;     // even count, same rounding as unikernel
+  total_iters = (total_iters + 3u) & ~3u;     // multiple of 4, same rounding as unikernel
   unsigned int passes = (total_iters + TOTAL_STAGES - 1) / TOTAL_STAGES;
   SLR_PASS_LOOP:
   for (unsigned int p = 0; p < passes; p++){

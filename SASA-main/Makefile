@@ -1,7 +1,7 @@
 #
 # SASA JACOBI2D temporal, 3 SLRs (24 PEs) on Alveo U55C.
-# PAIRS: 24 PEs in pairs, no intermediate division: even stage = sum of the 5 points (no /5),
-#        odd stage = sum / 25 (fdiv_by_25). 2 iterations = 8 fadd + 1 division. N must be even.
+# QUADS: 24 PEs in groups of 4, no intermediate division: stages 4j..4j+2 = sum of the 5 points (no /5),
+#        stage 4j+3 = sum / 625 (fdiv_by_625). 4 iterations = 16 fadd + 1 division. N must be a multiple of 4.
 # Two kernels from the SAME source sasa_src/unikernel.cpp -> two .xo:
 #   unikernel.xo   (SLR0: HBM, ping-pong, PEs 0..7)
 #   jacobi_slr.xo  (instantiated twice by system.cfg: SLR1 PEs 8..15, SLR2 PEs 16..23)

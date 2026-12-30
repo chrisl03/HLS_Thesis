@@ -1,4 +1,4 @@
-# run_hls.tcl — 3-SLR temporal chain, PAIRS of PEs (even stage: sum without /5, odd stage: /25): csim + csynth + cosim.
+# run_hls.tcl — 3-SLR temporal chain, QUADS of PEs (stages 4j..4j+2: sum without /5, stage 4j+3: /625): csim + csynth + cosim.
 #
 # A Vitis HLS project has ONE top, so the work is split in three projects (all from the same sources):
 #
@@ -7,8 +7,8 @@
 #  2. hls_project_io   : top = unikernel (SLR0).  csim + csynth + cosim  (TB mode -DCOSIM_IO)
 #  3. hls_project_slr  : top = jacobi_slr (SLR1/2). csim + csynth + cosim (TB mode -DCOSIM_SLR)
 #
-#  Projects 2 and 3: 16x1024 grid, N=34 -> 2 passes of 24 (pass 2 has 10 iterations left => the "skip" path of
-#  the PEs is exercised too), MAX_ITERS=40. PAIRS: N must be EVEN (only an odd stage gives a valid grid; odd N is rounded up). The TB pre-fills the input stream with what the other kernels would
+#  Projects 2 and 3: 16x1024 grid, N=36 -> 2 passes of 24 (pass 2 has 12 iterations left => the "skip" path of
+#  the PEs is exercised too), MAX_ITERS=40. QUADS: N must be a MULTIPLE OF 4 (only a 4j+3 stage gives a valid grid; other N are rounded up). The TB pre-fills the input stream with what the other kernels would
 #  send (computed by a pure C reference), makes ONE top call, and checks the output stream (per lane, within
 #  1e-3: -unsafe_math_optimizations lets the RTL reorder the float adds) plus the whole grid against the
 #  Jacobi golden. cosim therefore checks the RTL of each kernel, including its
@@ -62,7 +62,7 @@ close_project
 if {[lsearch $STEPS io] >= 0} {
 open_project -reset hls_project_io
 add_files     sasa_src/unikernel.cpp    -cflags "$F2"
-add_files -tb sasa_src/sasa_csim_tb.cpp -cflags "$F2 -DTOTAL_ITERS=34 -DCOSIM_IO"
+add_files -tb sasa_src/sasa_csim_tb.cpp -cflags "$F2 -DTOTAL_ITERS=36 -DCOSIM_IO"
 set_top unikernel
 make_solution unikernel
 csim_design
@@ -75,7 +75,7 @@ close_project
 if {[lsearch $STEPS slr] >= 0} {
 open_project -reset hls_project_slr
 add_files     sasa_src/unikernel.cpp    -cflags "$F2"
-add_files -tb sasa_src/sasa_csim_tb.cpp -cflags "$F2 -DTOTAL_ITERS=34 -DCOSIM_SLR"
+add_files -tb sasa_src/sasa_csim_tb.cpp -cflags "$F2 -DTOTAL_ITERS=36 -DCOSIM_SLR"
 set_top jacobi_slr
 make_solution jacobi_slr
 csim_design
@@ -88,7 +88,7 @@ close_project
 if {[lsearch $STEPS io_strict] >= 0} {
 open_project -reset hls_project_io_strict
 add_files     sasa_src/unikernel.cpp    -cflags "$F2"
-add_files -tb sasa_src/sasa_csim_tb.cpp -cflags "$F2 -DTOTAL_ITERS=34 -DCOSIM_IO -DSTRICT_BITEXACT"
+add_files -tb sasa_src/sasa_csim_tb.cpp -cflags "$F2 -DTOTAL_ITERS=36 -DCOSIM_IO -DSTRICT_BITEXACT"
 set_top unikernel
 make_solution unikernel 1
 csim_design
@@ -101,7 +101,7 @@ close_project
 if {[lsearch $STEPS slr_strict] >= 0} {
 open_project -reset hls_project_slr_strict
 add_files     sasa_src/unikernel.cpp    -cflags "$F2"
-add_files -tb sasa_src/sasa_csim_tb.cpp -cflags "$F2 -DTOTAL_ITERS=34 -DCOSIM_SLR -DSTRICT_BITEXACT"
+add_files -tb sasa_src/sasa_csim_tb.cpp -cflags "$F2 -DTOTAL_ITERS=36 -DCOSIM_SLR -DSTRICT_BITEXACT"
 set_top jacobi_slr
 make_solution jacobi_slr 1
 csim_design
