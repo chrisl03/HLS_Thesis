@@ -1,9 +1,7 @@
 #
-# SASA JACOBI2D Spatial_S on Alveo U55C: Vitis HLS port of the SASA codegen output (COUNT=15, BOARDER=streaming),
-# 3-SLR placement: the chain of 15 groups (1 I/O + 1 PE each, code unchanged) as 3 kernels of 5 groups, one per SLR
-# (what TAPA's floorplanning does for SASA), linked by AXI4-Stream (stream_connect in system.cfg):
-#   sasa_src/unikernel.cpp -> unikernel_top.xo + unikernel_mid.xo + unikernel_bot.xo -> unikernel.xclbin,
-#   30 m_axi on HBM[0..29].
+# SASA JACOBI2D Hybrid_R on Alveo U55C: Vitis HLS port of the SASA codegen output (COUNT=3, REPEAT=7, BOARDER=overlap).
+# ONE kernel = one spatial group (HBM read -> 7 temporal PEs -> HBM write, on-device ping-pong):
+#   sasa_src/unikernel.cpp -> unikernel.xo -> unikernel.xclbin with 3 CUs (system.cfg: one per SLR, HBM[0..5]).
 #
 
 SHELL := /bin/bash
@@ -42,8 +40,8 @@ SYSROOT      ?= $(SYSROOT_PATH)/sysroots/cortexa72-cortexa53-xilinx-linux
 
 # name of the xclbin (unikernel.xclbin, as before)
 KERNEL_NAME ?= unikernel
-# IMPORTANT: must match the 3 top function names in unikernel.cpp (one .xo each)
-KERNEL_NAMES := unikernel_top unikernel_mid unikernel_bot
+# IMPORTANT: must match the top function name in unikernel.cpp (one .xo; system.cfg makes 3 CUs of it)
+KERNEL_NAMES := unikernel
 # HLS clock given per kernel on the command line (no clock= line in hls.cfg, see hls.cfg)
 HLS_CLOCK   ?= 225000000
 
@@ -100,7 +98,7 @@ VPP_FLAGS += -t $(TARGET) --platform $(DEVICE) --save-temps --optimize 2 --repor
 ifneq ($(TARGET), hw)
 VPP_FLAGS += -g
 endif
-# kernel clock of the LINK (all 3 kernels). Without it v++ keeps the
+# kernel clock of the LINK (all 3 CUs). Without it v++ keeps the
 # platform default 300 MHz ([clock] defaultFreqHz in system.cfg was not applied).
 VPP_LDFLAGS += --kernel_frequency 225
 KERNEL_INC_FLAGS += -I$(KERNEL_DIR)
@@ -168,7 +166,7 @@ $(BUILD_DIR):
 ############################## Kernel Rules ##############################
 KERNEL_DEPS := $(wildcard $(KERNEL_DIR)/*.h) $(wildcard $(KERNEL_DIR)/*.hpp)
 
-# one v++ -c per kernel (same source file, different top: -k unikernel_top / _mid / _bot)
+# one v++ -c per kernel name (here only unikernel)
 ifeq ($(NO_HLS),1)
 $(KERNEL_XOS):
 	@test -f $@ || { echo "ERROR: Prebuilt kernel object not found: $@"; echo "Run 'make hls' or 'make all' first."; exit 1; }
