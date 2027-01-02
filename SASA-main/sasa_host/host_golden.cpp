@@ -1,9 +1,9 @@
-// host_golden.cpp — HARDWARE correctness check of the Hybrid_R design (SASA COUNT=3, REPEAT=7, overlap).
+// host_golden.cpp — HARDWARE correctness check of the Hybrid_R design (SASA COUNT=3, REPEAT=4, overlap).
 //
-// 3 groups = 3 CUs (unikernel_1/_2/_3), each one 240-row tile + the halo rows of all N iterations, 7 PEs, on-device
-// ping-pong (ceil(N/7) passes; result in buf1 if the pass count is odd, else in buf0). No communication between groups.
+// 3 groups = 3 CUs (unikernel_1/_2/_3), each one 240-row tile + the halo rows of all N iterations, 4 PEs, on-device
+// ping-pong (ceil(N/4) passes; result in buf1 if the pass count is odd, else in buf0). No communication between groups.
 //
-// For N = 1, 4, 8, 16, 64, 256 (1, 1, 2, 3, 10, 37 passes):
+// For N = 1, 4, 8, 16, 64, 256 (1, 1, 2, 4, 16, 64 passes):
 //   1. fill BOTH buffers of group k with GLOBAL rows k*240 - N + j (j = buffer row), non-harmonic sawtooth field
 //      (with N iterations, output row o is input row o+N)
 //   2. run the 3 CUs once with total_iters = N

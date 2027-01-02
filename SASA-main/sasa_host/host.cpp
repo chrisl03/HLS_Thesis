@@ -1,7 +1,7 @@
-// host.cpp — throughput sweep of the Hybrid_R design (SASA COUNT=3, REPEAT=7, overlap): 3 groups x 7 PEs.
+// host.cpp — throughput sweep of the Hybrid_R design (SASA COUNT=3, REPEAT=4, overlap): 3 groups x 4 PEs.
 //
 // unikernel_1 / _2 / _3 = the 3 spatial groups (3 CUs of the same kernel, one per SLR, own HBM pair each, no
-// communication between them). ONE launch of each CU performs all ceil(total_iters/7) passes internally (buf0<->buf1).
+// communication between them). ONE launch of each CU performs all ceil(total_iters/4) passes internally (buf0<->buf1).
 // Timed: from starting the 3 CUs until all 3 have finished.
 //
 // Throughput = GRID_ROWS*GRID_COLS*total_iters / time. Data is zeros (timing is data-independent);

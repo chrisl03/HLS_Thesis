@@ -10,7 +10,7 @@
 #define KERNEL_COUNT 3
 #define PART_ROWS GRID_ROWS / KERNEL_COUNT
 
-#define ITERATION 7        // = STAGE_COUNT: one pass per call of the PE loop (the kernel loops over the passes)
+#define ITERATION 4        // = STAGE_COUNT: one pass per call of the PE loop (the kernel loops over the passes)
 
 #include "ap_int.h"
 #include <inttypes.h>
@@ -19,14 +19,14 @@
 	const int WIDTH_FACTOR = DWIDTH/32;
 #define PARA_FACTOR 16
 
-#define STAGE_COUNT 7
+#define STAGE_COUNT 4
 #define TOP_APPEND 64
 #define BOTTOM_APPEND 65
-#define OVERLAP_TOP_OVERHEAD 15936
-#define OVERLAP_BOTTOM_OVERHEAD 16185
+#define OVERLAP_TOP_OVERHEAD 16128
+#define OVERLAP_BOTTOM_OVERHEAD 16380
 #define DECRE_TOP_APPEND 64
 #define DECRE_BOTTOM_APPEND 65
-#define TOTAL_STAGES STAGE_COUNT   // iterations per pass (7): the whole chain is inside the group kernel
+#define TOTAL_STAGES STAGE_COUNT   // iterations per pass (4): the whole chain is inside the group kernel
 #ifndef MAX_ITERS          // largest total_iters the HBM buffers are sized for
 #define MAX_ITERS 256
 #endif

@@ -1,8 +1,8 @@
-// Hybrid_R (SASA codegen COUNT=3, REPEAT=7, BOARDER=overlap), Vitis HLS port, kernel-internal ping-pong.
-//   ONE spatial group per kernel: HBM read -> 7 PEs (temporal stages 0..6) -> HBM write, PASS_LOOP / ping-pong.
+// Hybrid_R (SASA codegen COUNT=3, REPEAT=4, BOARDER=overlap), Vitis HLS port, kernel-internal ping-pong.
+//   ONE spatial group per kernel: HBM read -> 4 PEs (temporal stages 0..3) -> HBM write, PASS_LOOP / ping-pong.
 //   3 groups = 3 CUs of this same kernel (system.cfg: one per SLR, own HBM pair each), no communication between
 //   groups: every group reads its own tile (PART_ROWS = 240 rows) + the halo rows of ALL iterations (overlap scheme).
-// One pass (round) = STAGE_COUNT (7) iterations. PEs whose stage >= iterations left in the pass forward the data unchanged.
+// One pass (round) = STAGE_COUNT (4) iterations. PEs whose stage >= iterations left in the pass forward the data unchanged.
 // Classic division (x / (float)5), as in the codegen. Codegen bugs fixed as in our Temporal port: ping-pong (the codegen
 //   reads the ORIGINAL source in every round), skipped stages (SKIP_COPY), exact drain counts.
 #include <hls_stream.h>
@@ -317,24 +317,18 @@ void JACOBI2D_end(hls::stream<INTERFACE_WIDTH>& source,
   return;
 } // stencil kernel definition
 
-// one spatial group = 7 temporal stages (codegen: start, 5 x mid, end)
+// one spatial group = 4 temporal stages (codegen: start, 2 x mid, end)
 void jacobi_chain(hls::stream<INTERFACE_WIDTH>& source, hls::stream<INTERFACE_WIDTH>& product, int iters, int base)
 {
   #pragma HLS DATAFLOW
-  hls::stream<INTERFACE_WIDTH> t0, t1, t2, t3, t4, t5;
+  hls::stream<INTERFACE_WIDTH> t0, t1, t2;
   #pragma HLS STREAM variable=t0 depth=256
   #pragma HLS STREAM variable=t1 depth=256
   #pragma HLS STREAM variable=t2 depth=256
-  #pragma HLS STREAM variable=t3 depth=256
-  #pragma HLS STREAM variable=t4 depth=256
-  #pragma HLS STREAM variable=t5 depth=256
   JACOBI2D_start(source, t0, iters, base, 0);
   JACOBI2D_mid(t0, t1, iters, base, 1);
   JACOBI2D_mid(t1, t2, iters, base, 2);
-  JACOBI2D_mid(t2, t3, iters, base, 3);
-  JACOBI2D_mid(t3, t4, iters, base, 4);
-  JACOBI2D_mid(t4, t5, iters, base, 5);
-  JACOBI2D_end(t5, product, iters, base, 6);
+  JACOBI2D_end(t2, product, iters, base, 3);
 }
 
 // read the pass input from b0 (even pass) or b1 (odd pass) — each loop has ONE fixed bundle
@@ -355,7 +349,7 @@ static unsigned int len_after(unsigned int rem, unsigned int s){
   unsigned int done = (s < rem) ? s : rem;      // stages that actually iterate (the rest forward unchanged)
   return GRID_COLS/WIDTH_FACTOR*PART_ROWS + (TOP_APPEND+BOTTOM_APPEND)*(rem - done);
 }
-// write the pass output (after the 7 PEs) to b1 (even pass) or b0 (odd pass) — each loop has ONE fixed bundle
+// write the pass output (after the 4 PEs) to b1 (even pass) or b0 (odd pass) — each loop has ONE fixed bundle
 void write_product(INTERFACE_WIDTH* b0, INTERFACE_WIDTH* b1, bool odd, hls::stream<INTERFACE_WIDTH>& k_rd, uint32_t iters){
   // SASA overlap scheme: output keeps the halo still needed by the remaining passes
   const unsigned int N_out = len_after(iters, TOTAL_STAGES);
@@ -369,7 +363,7 @@ void write_product(INTERFACE_WIDTH* b0, INTERFACE_WIDTH* b1, bool odd, hls::stre
       b0[i] = k_rd.read(); }
   }
 }
-// one pass of the group: read -> 7 PEs -> write. SINGLE call site.
+// one pass of the group: read -> 4 PEs -> write. SINGLE call site.
 static void one_pass(INTERFACE_WIDTH* b0, INTERFACE_WIDTH* b1, bool odd, int iters_this){
   #pragma HLS DATAFLOW
   hls::stream<INTERFACE_WIDTH> k_wr_0, k_rd_0;
@@ -381,8 +375,8 @@ static void one_pass(INTERFACE_WIDTH* b0, INTERFACE_WIDTH* b1, bool odd, int ite
 }
 
 // Group kernel (one .xo, 3 CUs = the 3 spatial groups). Kernel-internal ping-pong, SASA overlap scheme:
-// ceil(total_iters/STAGE_COUNT) passes, even: buf0->buf1, odd: buf1->buf0. Pass p has rem = total_iters - 7p iterations
-// left; it reads tile+halo(rem) and writes tile+halo(rem-7) (just the tile in the last pass). total_iters: 1..MAX_ITERS.
+// ceil(total_iters/STAGE_COUNT) passes, even: buf0->buf1, odd: buf1->buf0. Pass p has rem = total_iters - 4p iterations
+// left; it reads tile+halo(rem) and writes tile+halo(rem-4) (just the tile in the last pass). total_iters: 1..MAX_ITERS.
 // Final 240-row tile is at offset 0 of buf1 when `passes` is odd, else of buf0.
 void unikernel(INTERFACE_WIDTH* buf0, INTERFACE_WIDTH* buf1, uint32_t total_iters){
   #pragma HLS INTERFACE m_axi port=buf0 bundle=gmem0 max_read_burst_length=64 max_write_burst_length=64 num_read_outstanding=8 num_write_outstanding=8 depth=MIDDLE_REGION

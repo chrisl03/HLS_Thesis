@@ -1,8 +1,8 @@
-# run_hls.tcl — Hybrid_R (SASA COUNT=3, REPEAT=7, overlap): 3 groups = 3 CUs of ONE kernel (unikernel), 7 PEs each.
+# run_hls.tcl — Hybrid_R (SASA COUNT=3, REPEAT=4, overlap): 3 groups = 3 CUs of ONE kernel (unikernel), 4 PEs each.
 #
-#  1. hls_project_hr_sys    : csim only, full 720x1024 grid, N=16 -> 3 passes (7, 7, 2: the "skip" path of the PEs is
+#  1. hls_project_hr_sys    : csim only, full 720x1024 grid, N=14 -> 4 passes (4, 4, 4, 2: the "skip" path of the PEs is
 #                             exercised too), all 3 groups (3 calls of unikernel), whole grid vs the Jacobi golden.
-#  2. hls_project_hr        : small 24x1024 grid (3 x 8 rows), MAX_ITERS=16, N=9 -> 2 passes (7, 2), group 1 only
+#  2. hls_project_hr        : small 24x1024 grid (3 x 8 rows), MAX_ITERS=16, N=9 -> 3 passes (4, 4, 1), group 1 only
 #                             (-DTB_GROUP=1, real halo on both sides, 1 cosim transaction): csim + csynth + cosim,
 #                             within 1e-2 (-unsafe_math_optimizations lets the RTL reorder the float adds).
 #  3. hls_project_hr_strict : same as 2. but synthesized WITHOUT -unsafe_math_optimizations and checked BIT-EXACT.
@@ -35,7 +35,7 @@ set F2 "-std=c++14 -Isasa_src -DGRID_ROWS=24 -DMAX_ITERS=16"
 if {[lsearch $STEPS sys] >= 0} {
 open_project -reset hls_project_hr_sys
 add_files     sasa_src/unikernel.cpp    -cflags "-std=c++14 -Isasa_src"
-add_files -tb sasa_src/sasa_csim_tb.cpp -cflags "-std=c++14 -Isasa_src -DTOTAL_ITERS=16"
+add_files -tb sasa_src/sasa_csim_tb.cpp -cflags "-std=c++14 -Isasa_src -DTOTAL_ITERS=14"
 set_top unikernel
 make_solution unikernel
 csim_design

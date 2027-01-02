@@ -1,6 +1,6 @@
 #
-# SASA JACOBI2D Hybrid_R on Alveo U55C: Vitis HLS port of the SASA codegen output (COUNT=3, REPEAT=7, BOARDER=overlap).
-# ONE kernel = one spatial group (HBM read -> 7 temporal PEs -> HBM write, on-device ping-pong):
+# SASA JACOBI2D Hybrid_R on Alveo U55C: Vitis HLS port of the SASA codegen output (COUNT=3, REPEAT=4, BOARDER=overlap).
+# ONE kernel = one spatial group (HBM read -> 4 temporal PEs -> HBM write, on-device ping-pong):
 #   sasa_src/unikernel.cpp -> unikernel.xo -> unikernel.xclbin with 3 CUs (system.cfg: one per SLR, HBM[0..5]).
 #
 
